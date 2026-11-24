@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import zlib from 'node:zlib';
 import * as cheerio from 'cheerio';
 import { createClient } from '@supabase/supabase-js';
@@ -645,6 +647,238 @@ function buildProxyFetchUrl(proxyTemplate: string, targetUrl: string): string {
   return `${trimmed.replace(/\/+$/, '')}/${targetUrl}`;
 }
 
+interface NodeHttpResponse {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: Buffer;
+  finalUrl: string;
+}
+
+const RELAXABLE_TLS_CODES = new Set([
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+function extractErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  const e = err as { code?: unknown; cause?: unknown; name?: unknown };
+  if (typeof e.code === 'string' && e.code) return e.code;
+  if (e.cause && typeof e.cause === 'object') {
+    const c = e.cause as { code?: unknown; name?: unknown };
+    if (typeof c.code === 'string' && c.code) return c.code;
+    if (typeof c.name === 'string' && c.name) return c.name;
+  }
+  return typeof e.name === 'string' ? e.name : '';
+}
+
+function formatReadableFetchError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  if (err instanceof HttpStatusError) return err.message;
+
+  const code = extractErrorCode(err);
+  const lowerMsg = err.message.toLowerCase();
+  const causeMsg =
+    err.cause instanceof Error
+      ? err.cause.message
+      : typeof err.cause === 'string'
+        ? err.cause
+        : '';
+  const combined = `${lowerMsg} ${causeMsg.toLowerCase()} ${code.toLowerCase()}`;
+
+  if (
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'ETIMEDOUT' ||
+    err.name === 'AbortError' ||
+    combined.includes('timeout') ||
+    combined.includes('timed out')
+  ) {
+    return `সার্ভার সময়মতো রেসপন্স করেনি (${code || 'TIMEOUT'})`;
+  }
+  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || combined.includes('econnreset') || combined.includes('disconnected')) {
+    return `সার্ভার কানেকশন বিচ্ছিন্ন করেছে (${code || 'ECONNRESET'})`;
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return `কলেজের ওয়েবসাইট ঠিকানা পাওয়া যায়নি (${code})`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return `সার্ভার কানেকশন গ্রহণ করেনি (${code})`;
+  }
+  if (RELAXABLE_TLS_CODES.has(code) || combined.includes('certificate') || combined.includes('ssl')) {
+    return `কলেজ সার্ভারের SSL সার্টিফিকেট ত্রুটি (${code || 'TLS_ERROR'})`;
+  }
+  if (lowerMsg === 'fetch failed' && (causeMsg || code)) {
+    return `${causeMsg || 'নেটওয়ার্ক কানেকশন ব্যর্থ'}${code ? ` (${code})` : ''}`;
+  }
+  return err.message;
+}
+
+function decompressHttpBody(raw: Buffer, contentEncoding: string): Buffer {
+  const enc = contentEncoding.toLowerCase();
+  try {
+    if (enc.includes('br')) return zlib.brotliDecompressSync(raw);
+    if (enc.includes('gzip')) return zlib.gunzipSync(raw);
+    if (enc.includes('deflate')) return zlib.inflateSync(raw);
+  } catch {
+    // fallback to raw bytes if server lied about Content-Encoding
+  }
+  return raw;
+}
+
+function nodeHttpRequestOnce(
+  targetUrl: string,
+  options: {
+    headers: Record<string, string>;
+    timeoutMs: number;
+    maxBytes?: number;
+    rejectUnauthorized?: boolean;
+    forceHttp1?: boolean;
+    family?: 4 | 6;
+  },
+  redirectsLeft = 5
+): Promise<NodeHttpResponse> {
+  return new Promise((resolve, reject) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(targetUrl);
+    } catch {
+      reject(new Error(`Invalid URL: ${targetUrl}`));
+      return;
+    }
+
+    const isHttps = parsedUrl.protocol === 'https:';
+    const client = isHttps ? https : http;
+    const maxBytes = options.maxBytes ?? 30 * 1024 * 1024;
+    let settled = false;
+
+    const finishErr = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+
+    const req = client.request(
+      parsedUrl,
+      {
+        method: 'GET',
+        headers: {
+          'Accept-Encoding': 'gzip, deflate, br',
+          Connection: 'close',
+          ...options.headers,
+        },
+        timeout: options.timeoutMs,
+        ...(options.family ? { family: options.family } : {}),
+        ...(isHttps
+          ? {
+              rejectUnauthorized: options.rejectUnauthorized ?? true,
+              ...(options.forceHttp1 ? { ALPNProtocols: ['http/1.1'] } : {}),
+            }
+          : {}),
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const statusText = res.statusMessage || '';
+        const location = res.headers.location;
+
+        if (
+          location &&
+          [301, 302, 303, 307, 308].includes(status) &&
+          redirectsLeft > 0
+        ) {
+          res.resume();
+          try {
+            const nextUrl = new URL(location, parsedUrl).href;
+            settled = true;
+            nodeHttpRequestOnce(nextUrl, options, redirectsLeft - 1).then(resolve, reject);
+          } catch (redirErr) {
+            finishErr(redirErr instanceof Error ? redirErr : new Error(String(redirErr)));
+          }
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let receivedBytes = 0;
+
+        res.on('data', (chunk: Buffer | string) => {
+          const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+          receivedBytes += buf.length;
+          if (receivedBytes > maxBytes) {
+            req.destroy();
+            finishErr(new Error(`Response exceeded max limit (${maxBytes} bytes)`));
+            return;
+          }
+          chunks.push(buf);
+        });
+
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(hardTimer);
+          const normHeaders: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === 'string') normHeaders[k.toLowerCase()] = v;
+            else if (Array.isArray(v)) normHeaders[k.toLowerCase()] = v.join(', ');
+          }
+          const rawBody = Buffer.concat(chunks);
+          const body = decompressHttpBody(rawBody, normHeaders['content-encoding'] || '');
+          resolve({
+            status,
+            statusText,
+            headers: normHeaders,
+            body,
+            finalUrl: parsedUrl.href,
+          });
+        });
+
+        res.on('error', (err) => {
+          clearTimeout(hardTimer);
+          finishErr(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    );
+
+    const hardTimer = setTimeout(() => {
+      req.destroy(Object.assign(new Error(`Request timed out after ${options.timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    }, options.timeoutMs + 1500);
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error(`Socket timed out after ${options.timeoutMs}ms`), { code: 'ETIMEDOUT' }));
+    });
+
+    req.on('error', (err) => {
+      clearTimeout(hardTimer);
+      finishErr(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    req.end();
+  });
+}
+
+async function nodeHttpRequestWithTlsFallback(
+  targetUrl: string,
+  options: {
+    headers: Record<string, string>;
+    timeoutMs: number;
+    maxBytes?: number;
+    forceHttp1?: boolean;
+    family?: 4 | 6;
+  }
+): Promise<NodeHttpResponse> {
+  try {
+    return await nodeHttpRequestOnce(targetUrl, { ...options, rejectUnauthorized: true });
+  } catch (err) {
+    const code = extractErrorCode(err);
+    if (RELAXABLE_TLS_CODES.has(code)) {
+      console.warn(`[TLS Fallback] Retrying ${targetUrl} with relaxed certificate check (${code})`);
+      return await nodeHttpRequestOnce(targetUrl, { ...options, rejectUnauthorized: false });
+    }
+    throw err;
+  }
+}
+
 async function fetchHtmlWithDetails(
   targetUrl: string,
   selectorConfig: SelectorConfig = {}
@@ -670,11 +904,11 @@ async function fetchHtmlWithDetails(
   let lastStatusText = 'NetworkError';
   let lastError: unknown = null;
 
-  // ৩ বার রিট্রাই + ভিন্ন User-Agent ও Referer রোটেশন (সরকারি সাইটের ব্লক/টাইমআউট এড়াতে)
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const ua = BROWSER_USER_AGENTS[(attempt + Math.floor(Math.random() * BROWSER_USER_AGENTS.length)) % BROWSER_USER_AGENTS.length];
+  // ধাপ ১: দ্রুত নেটিভ fetch (১০ সেকেন্ড) — স্বাভাবিক ফাস্ট সাইটের জন্য
+  {
+    const ua = BROWSER_USER_AGENTS[0];
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), attempt === 0 ? 10000 : 14000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     try {
       const response = await fetch(targetUrl, {
@@ -708,30 +942,73 @@ async function fetchHtmlWithDetails(
         .trim()
         .slice(0, 200);
       console.warn(
-        `[Fetch Attempt ${attempt + 1}/3] url=${targetUrl} status=${response.status} statusText="${response.statusText}" bodyPreview="${bodyPreview}"`
+        `[Fetch Attempt 1/3] url=${targetUrl} status=${response.status} statusText="${response.statusText}" bodyPreview="${bodyPreview}"`
       );
 
-      // 404 হলে সাথে সাথে SPA fallback-এ যেতে দেবো (রিট্রাই নয়)
+      // 404 হলে সাথে সাথে SPA fallback-এ যেতে দেবো
       if (response.status === 404) {
         return { ok: false, status: 404, statusText: response.statusText };
       }
-
-      // 403 / 429 / 5xx হলে অন্য User-Agent দিয়ে আবার চেষ্টা করবে
-      if (response.status === 403 || response.status === 429 || response.status >= 500) {
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-        continue;
+      if (response.status !== 403 && response.status !== 429 && response.status < 500) {
+        return { ok: false, status: response.status, statusText: response.statusText };
       }
-
-      return { ok: false, status: response.status, statusText: response.statusText };
     } catch (err: unknown) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.warn(`[Fetch Attempt ${attempt + 1}/3 Failed] url=${targetUrl} error="${errMsg}"`);
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-      }
+      console.warn(
+        `[Fetch Attempt 1/3 Failed] url=${targetUrl} error="${formatReadableFetchError(err)}"`
+      );
     } finally {
       clearTimeout(timeoutId);
+    }
+  }
+
+  // ধাপ ২ ও ৩: node:https/http ফলব্যাক (undici-র ১০ সেকেন্ড connectTimeout সীমা এড়িয়ে ৩৫-৪২ সেকেন্ড + IPv4 + HTTP/1.1 + gzip)
+  for (let attempt = 1; attempt < 3; attempt++) {
+    await new Promise((r) => setTimeout(r, 900 * attempt));
+    const ua = BROWSER_USER_AGENTS[(attempt + Math.floor(Math.random() * BROWSER_USER_AGENTS.length)) % BROWSER_USER_AGENTS.length];
+    const timeoutMs = attempt === 1 ? 35000 : 42000;
+
+    try {
+      const res = await nodeHttpRequestWithTlsFallback(targetUrl, {
+        headers: {
+          'User-Agent': ua,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Cache-Control': 'no-cache',
+          ...(attempt === 1 && originHeader ? { Referer: originHeader } : {}),
+          ...customHeaders,
+        },
+        timeoutMs,
+        forceHttp1: true,
+        family: 4,
+      });
+
+      if (res.status >= 200 && res.status < 300) {
+        return {
+          ok: true,
+          status: res.status,
+          html: res.body.toString('utf8'),
+          finalUrl: res.finalUrl || targetUrl,
+        };
+      }
+
+      lastStatus = res.status;
+      lastStatusText = res.statusText;
+      console.warn(
+        `[Fetch Attempt ${attempt + 1}/3] url=${targetUrl} status=${res.status} statusText="${res.statusText}"`
+      );
+
+      if (res.status === 404) {
+        return { ok: false, status: 404, statusText: res.statusText };
+      }
+      if (res.status !== 403 && res.status !== 429 && res.status < 500) {
+        return { ok: false, status: res.status, statusText: res.statusText };
+      }
+    } catch (err: unknown) {
+      lastError = err;
+      console.warn(
+        `[Fetch Attempt ${attempt + 1}/3 Failed] url=${targetUrl} error="${formatReadableFetchError(err)}"`
+      );
     }
   }
 
@@ -739,7 +1016,7 @@ async function fetchHtmlWithDetails(
   if (proxyTemplate) {
     const proxiedUrl = buildProxyFetchUrl(proxyTemplate, targetUrl);
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
     try {
       console.log(`[Proxy Fallback] Trying proxy for ${targetUrl}...`);
       const proxyRes = await fetch(proxiedUrl, {
@@ -761,7 +1038,7 @@ async function fetchHtmlWithDetails(
         };
       }
     } catch (proxyErr) {
-      console.warn(`[Proxy Fallback Failed] ${proxyErr instanceof Error ? proxyErr.message : String(proxyErr)}`);
+      console.warn(`[Proxy Fallback Failed] ${formatReadableFetchError(proxyErr)}`);
     } finally {
       clearTimeout(timeoutId);
     }
@@ -776,7 +1053,7 @@ async function fetchHtmlWithDetails(
 
 async function renderSpaWithPlaywright(
   targetUrl: string,
-  options?: { spaOriginUrl?: string }
+  options?: { spaOriginUrl?: string; timeoutMs?: number }
 ): Promise<{ html: string; finalUrl: string }> {
   const { chromium } = await import('playwright');
   const launchArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'];
@@ -812,13 +1089,15 @@ async function renderSpaWithPlaywright(
   try {
     const context = await browser.newContext({
       userAgent:
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
       locale: 'bn-BD',
+      ignoreHTTPSErrors: true,
     });
     const page = await context.newPage();
 
     const entryUrl = options?.spaOriginUrl || targetUrl;
-    await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    const gotoTimeout = options?.timeoutMs ?? 30000;
+    await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: gotoTimeout });
     await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
 
     await page
@@ -950,6 +1229,31 @@ async function scrapeCollegeNotices(
 
     return staticParsed;
   } catch (err: unknown) {
+    // নেটওয়ার্ক/টাইমআউট/TLS এররে সরাসরি fetch ব্যর্থ হলে আসল হেডলেস ক্রোম (BoringSSL) দিয়ে শেষ চেষ্টা
+    if (!(err instanceof HttpStatusError)) {
+      console.log(
+        `[Browser Network Fallback] Direct HTTP failed (${formatReadableFetchError(err)}) for ${noticeUrl}. Trying Playwright...`
+      );
+      try {
+        const rendered = await renderSpaWithPlaywright(noticeUrl, { timeoutMs: 45000 });
+        const parsedBrowser = extractNoticesFromHtml(
+          rendered.html,
+          rendered.finalUrl,
+          selectorConfig
+        );
+        if (parsedBrowser.notices.length > 0) {
+          console.log(
+            `[Browser Network Fallback] Success via Playwright (${parsedBrowser.notices.length} notices)`
+          );
+          return parsedBrowser;
+        }
+      } catch (pwErr) {
+        console.warn(
+          `[Browser Network Fallback Failed] ${pwErr instanceof Error ? pwErr.message : String(pwErr)}`
+        );
+      }
+    }
+
     if (err instanceof Error) {
       const errWithCause = err as Error & { cause?: unknown };
       const causeDetails = errWithCause.cause
@@ -969,13 +1273,16 @@ async function scrapeCollegeNotices(
         url: noticeUrl,
         name: err.name,
         message: err.message,
+        readable: formatReadableFetchError(err),
         timedOut: err.name === 'AbortError',
         cause: causeDetails ?? null,
       });
     } else {
       console.error('[Fetch Failed Details]', { url: noticeUrl, error: String(err) });
     }
-    throw err;
+
+    if (err instanceof HttpStatusError) throw err;
+    throw new Error(formatReadableFetchError(err));
   }
 }
 
@@ -1411,22 +1718,70 @@ async function tryDownloadDirectAttachment(
   const normalizedUrl = normalizeAttachmentUrl(targetUrl);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15000);
+  const ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
   try {
     const res = await fetch(normalizedUrl, {
       method: 'GET',
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        'User-Agent': ua,
       },
       signal: controller.signal,
     });
 
-    if (!res.ok) return null;
+    if (res.ok) {
+      const finalUrl = res.url || normalizedUrl;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isPdf = contentType.includes('application/pdf') || (!contentType.includes('text/html') && looksLikePdfUrl(finalUrl));
+      const isImage =
+        (contentType.startsWith('image/') && !contentType.includes('svg')) ||
+        (!contentType.includes('text/html') && looksLikeImageUrl(finalUrl));
 
-    const finalUrl = res.url || normalizedUrl;
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    const isPdf = contentType.includes('application/pdf') || (!contentType.includes('text/html') && looksLikePdfUrl(finalUrl));
+      if (!isPdf && !isImage) return null;
+
+      const kind: 'pdf' | 'image' = isPdf ? 'pdf' : 'image';
+      const maxBytes = kind === 'pdf' ? 20 * 1024 * 1024 : 10 * 1024 * 1024;
+      const contentLengthHeader = res.headers.get('content-length');
+      if (contentLengthHeader && Number(contentLengthHeader) > maxBytes) {
+        console.warn(`[Attachment] Skipping oversized ${kind} (${contentLengthHeader} bytes): ${finalUrl}`);
+        return null;
+      }
+
+      const buffer = await res.arrayBuffer();
+      if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
+        return null;
+      }
+
+      return {
+        kind,
+        buffer,
+        contentType: isPdf ? 'application/pdf' : contentType || 'image/jpeg',
+        filename: buildSafeAttachmentFilename(title, finalUrl, kind, contentType),
+      };
+    }
+  } catch (err: unknown) {
+    console.warn(`[Attachment] Fast fetch failed (${formatReadableFetchError(err)}), retrying via node:https: ${targetUrl}`);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  // ধীরগতির সরকারি সার্ভারের PDF/ছবির জন্য node:https ফলব্যাক (৩০ সেকেন্ড)
+  try {
+    const fallbackRes = await nodeHttpRequestWithTlsFallback(normalizedUrl, {
+      headers: { 'User-Agent': ua },
+      timeoutMs: 30000,
+      maxBytes: 20 * 1024 * 1024,
+      forceHttp1: true,
+      family: 4,
+    });
+    if (fallbackRes.status < 200 || fallbackRes.status >= 300) return null;
+
+    const finalUrl = fallbackRes.finalUrl || normalizedUrl;
+    const contentType = (fallbackRes.headers['content-type'] || '').toLowerCase();
+    const isPdf =
+      contentType.includes('application/pdf') ||
+      (!contentType.includes('text/html') && looksLikePdfUrl(finalUrl));
     const isImage =
       (contentType.startsWith('image/') && !contentType.includes('svg')) ||
       (!contentType.includes('text/html') && looksLikeImageUrl(finalUrl));
@@ -1435,29 +1790,24 @@ async function tryDownloadDirectAttachment(
 
     const kind: 'pdf' | 'image' = isPdf ? 'pdf' : 'image';
     const maxBytes = kind === 'pdf' ? 20 * 1024 * 1024 : 10 * 1024 * 1024;
-    const contentLengthHeader = res.headers.get('content-length');
-    if (contentLengthHeader && Number(contentLengthHeader) > maxBytes) {
-      console.warn(`[Attachment] Skipping oversized ${kind} (${contentLengthHeader} bytes): ${finalUrl}`);
+    if (fallbackRes.body.length === 0 || fallbackRes.body.length > maxBytes) {
       return null;
     }
 
-    const buffer = await res.arrayBuffer();
-    if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
-      return null;
-    }
+    const arrayBuf = fallbackRes.body.buffer.slice(
+      fallbackRes.body.byteOffset,
+      fallbackRes.body.byteOffset + fallbackRes.body.byteLength
+    ) as ArrayBuffer;
 
     return {
       kind,
-      buffer,
+      buffer: arrayBuf,
       contentType: isPdf ? 'application/pdf' : contentType || 'image/jpeg',
       filename: buildSafeAttachmentFilename(title, finalUrl, kind, contentType),
     };
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[Attachment] Download error (${msg}): ${targetUrl}`);
+  } catch (fallbackErr: unknown) {
+    console.warn(`[Attachment] Fallback download failed (${formatReadableFetchError(fallbackErr)}): ${targetUrl}`);
     return null;
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
@@ -2431,7 +2781,7 @@ async function runTestMode(): Promise<void> {
     );
   } catch (err: unknown) {
     const errName = err instanceof Error ? err.name : 'UnknownError';
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = formatReadableFetchError(err);
     const errStatus = err instanceof HttpStatusError ? err.status : undefined;
 
     console.error('[Test Mode Error]', { name: errName, message: errMsg, status: errStatus });
@@ -2565,7 +2915,7 @@ async function runBaselineMode(): Promise<void> {
     );
   } catch (err: unknown) {
     const errName = err instanceof Error ? err.name : 'BaselineError';
-    const errMsg = err instanceof Error ? err.message : String(err);
+    const errMsg = formatReadableFetchError(err);
     const errStatus = err instanceof HttpStatusError ? err.status : undefined;
 
     await supabase
@@ -2739,7 +3089,7 @@ async function main() {
       }
     } catch (err: unknown) {
       failedColleges += 1;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatReadableFetchError(err);
       console.error(`[Error] ${college.name}: ${message}`);
       await updateCollegeHealth(college, { ok: false, errorMessage: message }, globalConfig);
       collegeResults.push({

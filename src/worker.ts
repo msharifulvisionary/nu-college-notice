@@ -3934,7 +3934,26 @@ async function handleMediaProxy(request: Request): Promise<Response> {
   }
 
   try {
-    let upstreamRes = await fetchWithPreviewHeaders(normalizedUrl, 18000);
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetchWithPreviewHeaders(normalizedUrl, 25000);
+    } catch {
+      upstreamRes = await fetchWithPreviewHeaders(normalizedUrl, 25000, {
+        userAgentIndex: 1,
+        omitReferer: true,
+      });
+    }
+
+    if (!upstreamRes.ok && (upstreamRes.status === 403 || upstreamRes.status === 406 || upstreamRes.status >= 500)) {
+      const retryRes = await fetchWithPreviewHeaders(normalizedUrl, 20000, {
+        userAgentIndex: 1,
+        omitReferer: true,
+      }).catch(() => null);
+      if (retryRes && retryRes.ok) {
+        upstreamRes = retryRes;
+      }
+    }
+
     upstreamRes = await resolveGoogleDriveConfirmationResponse(upstreamRes, upstreamRes.url || normalizedUrl);
 
     if (!upstreamRes.ok) {
