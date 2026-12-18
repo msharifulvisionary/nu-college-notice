@@ -18,10 +18,13 @@ import {
   MessageSquare,
   Hash,
   BookOpen,
+  ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import {
   AdminBroadcastPayload,
   AdminBroadcastResponse,
+  TelegramBotVerifyResponse,
   TelegramSettingsResponse,
   TelegramWebhookStatus,
 } from '../types';
@@ -36,6 +39,7 @@ interface TelegramTesterProps {
   onTestTelegram: (
     payload?: string | { message?: string; chat_id?: string; thread_id?: number | null }
   ) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  onVerifyBotToken: (botToken?: string) => Promise<TelegramBotVerifyResponse>;
   onSendDailyDigest: () => Promise<{ ok: boolean; message?: string; error?: string }>;
   onSendBroadcast: (payload: AdminBroadcastPayload) => Promise<AdminBroadcastResponse>;
   onLoadWebhookStatus: () => Promise<TelegramWebhookStatus>;
@@ -118,6 +122,7 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
   onLoadSettings,
   onSaveSettings,
   onTestTelegram,
+  onVerifyBotToken,
   onSendDailyDigest,
   onSendBroadcast,
   onLoadWebhookStatus,
@@ -138,6 +143,8 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
 
   const [isLoadingSettings, setIsLoadingSettings] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isVerifyingBot, setIsVerifyingBot] = useState(false);
+  const [botCheckResult, setBotCheckResult] = useState<TelegramBotVerifyResponse | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [isSendingDigest, setIsSendingDigest] = useState(false);
   const [resultMsg, setResultMsg] = useState<{ success: boolean; text: string } | null>(null);
@@ -247,6 +254,21 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
       setResultMsg({ success: false, text: msg });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleVerifyBotOnly = async () => {
+    setIsVerifyingBot(true);
+    setBotCheckResult(null);
+    setResultMsg(null);
+    try {
+      const res = await onVerifyBotToken(botToken.trim() || undefined);
+      setBotCheckResult(res);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'বট টোকেন যাচাই করতে সমস্যা হয়েছে।';
+      setBotCheckResult({ ok: false, active: false, error: msg });
+    } finally {
+      setIsVerifyingBot(false);
     }
   };
 
@@ -397,7 +419,7 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
     }
   };
 
-  const anyBusy = isSaving || isTesting || isSendingDigest;
+  const anyBusy = isSaving || isTesting || isSendingDigest || isVerifyingBot;
 
   return (
     <div className="space-y-6 mb-8">
@@ -437,28 +459,48 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="relative">
-                  <input
-                    type={showToken ? 'text' : 'password'}
-                    required={!hasSavedToken}
-                    value={botToken}
-                    onChange={(e) => setBotToken(e.target.value)}
-                    placeholder={
-                      hasSavedToken
-                        ? 'আগের টোকেন রাখতে ফাঁকা রাখুন'
-                        : 'e.g. 8688629221:AAEGxORa...'
-                    }
-                    className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-3.5 pr-9 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-sky-500 focus:bg-white"
-                  />
+                <div className="flex items-center space-x-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showToken ? 'text' : 'password'}
+                      required={!hasSavedToken}
+                      value={botToken}
+                      onChange={(e) => setBotToken(e.target.value)}
+                      placeholder={
+                        hasSavedToken
+                          ? 'আগের টোকেন রাখতে ফাঁকা রাখুন'
+                          : 'e.g. 8688629221:AAEGxORa...'
+                      }
+                      className="w-full bg-slate-50 border border-slate-200 rounded-lg pl-3.5 pr-9 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-sky-500 focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowToken(!showToken)}
+                      className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      aria-label="টোকেন দেখান বা লুকান"
+                    >
+                      {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => setShowToken(!showToken)}
-                    className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                    aria-label="টোকেন দেখান বা লুকান"
+                    onClick={handleVerifyBotOnly}
+                    disabled={anyBusy || (!botToken.trim() && !hasSavedToken)}
+                    title="কোনো Chat ID ছাড়াই শুধু Bot Token দিয়ে বটটি সক্রিয় আছে কিনা যাচাই করুন"
+                    className="inline-flex items-center space-x-1 px-2.5 py-2 bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border border-slate-200 hover:border-emerald-300 rounded-lg text-[11px] font-bold transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {isVerifyingBot ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                    )}
+                    <span>{isVerifyingBot ? 'চেক হচ্ছে...' : 'বট চেক'}</span>
                   </button>
                 </div>
+                <p className="text-[10px] text-slate-500 mt-1">
+                  শুধু বট সক্রিয় আছে কিনা দেখতে Chat ID ছাড়াই <strong>বট চেক</strong> চাপুন।
+                </p>
               </div>
 
               {/* Default Chat ID Input */}
@@ -497,6 +539,64 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
                 </p>
               </div>
             </div>
+
+            {/* শুধুমাত্র Bot Token দিয়ে বট সক্রিয় যাচাইয়ের ফলাফল */}
+            {botCheckResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                  botCheckResult.ok && botCheckResult.active
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                <div className="flex items-start space-x-2.5">
+                  {botCheckResult.ok && botCheckResult.active ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  )}
+                  <div className="space-y-1">
+                    <p className="font-bold">
+                      {botCheckResult.ok && botCheckResult.active
+                        ? botCheckResult.message || 'বটটি সম্পূর্ণ সক্রিয় আছে!'
+                        : botCheckResult.error || 'বট টোকেনটি যাচাই করা যায়নি।'}
+                    </p>
+                    {botCheckResult.bot && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-emerald-800">
+                        <span>
+                          নাম: <strong>{botCheckResult.bot.first_name}</strong>
+                        </span>
+                        {botCheckResult.bot.username && (
+                          <span>
+                            ইউজারনেম:{' '}
+                            <strong className="font-mono">@{botCheckResult.bot.username}</strong>
+                          </span>
+                        )}
+                        <span className="font-mono tabular-nums">
+                          Bot ID: {botCheckResult.bot.id}
+                        </span>
+                        <span>
+                          গ্রুপ সাপোর্ট:{' '}
+                          {botCheckResult.bot.can_join_groups !== false ? 'হ্যাঁ' : 'বন্ধ'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {botCheckResult.bot?.username && (
+                  <a
+                    href={`https://t.me/${botCheckResult.bot.username}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center space-x-1 px-3 py-1.5 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-bold text-[11px] transition-colors shrink-0 self-start sm:self-center"
+                  >
+                    <span>বট ওপেন করুন</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+            )}
 
             {/* Test Message & Specific Group/Topic Override */}
             <div className="p-3.5 rounded-xl bg-slate-50/80 border border-slate-200 space-y-3">

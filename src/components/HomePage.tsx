@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  Bell,
   Building2,
   Search,
   ExternalLink,
@@ -21,6 +20,7 @@ import {
 import { College, Notice } from '../types';
 import { formatCleanNoticeDate, sortNoticesByDateDesc } from '../lib/dateSort';
 import { NoticePreviewModal } from './NoticePreviewModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HomePageProps {
   colleges: College[];
@@ -182,9 +182,11 @@ export const HomePage: React.FC<HomePageProps> = ({
               className="flex items-center space-x-3 cursor-pointer select-none group"
               title="লোগোতে ৫ বার ক্লিক করলে এডমিন প্যানেল ওপেন হবে"
             >
-              <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-md shadow-emerald-600/20 shrink-0 transition-transform group-hover:scale-105 active:scale-95">
-                <Bell className="w-5 h-5" />
-              </div>
+              <img
+                src="/icon.svg"
+                alt="notice"
+                className="w-10 h-10 rounded-xl shadow-md shadow-emerald-600/20 shrink-0 transition-transform group-hover:scale-105 active:scale-95"
+              />
               <div>
                 <div className="flex items-center space-x-2">
                   <h1 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight leading-tight group-hover:text-emerald-700 transition-colors">
@@ -202,8 +204,9 @@ export const HomePage: React.FC<HomePageProps> = ({
               </div>
             </div>
 
-            {/* Refresh Notices Action */}
+            {/* App Install & Refresh Actions */}
             <div className="flex items-center space-x-2">
+              <PWAInstallButton />
               <button
                 onClick={onRefreshNotices}
                 disabled={isRefreshing}
@@ -535,10 +538,8 @@ export const HomePage: React.FC<HomePageProps> = ({
       <footer className="bg-slate-900 text-slate-300 border-t border-slate-800 mt-12 py-7 px-4">
         <div className="max-w-7xl mx-auto flex flex-col items-center justify-center text-center space-y-3">
           <div className="flex items-center space-x-2 text-white font-bold text-sm">
-            <div className="w-6 h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
-              <Bell className="w-3.5 h-3.5" />
-            </div>
-            <span>জাতীয় বিশ্ববিদ্যালয় ও কলেজ নোটিশ বোর্ড</span>
+            <img src="/icon.svg" alt="notice" className="w-6 h-6 rounded-lg shrink-0" />
+            <span>notice — জাতীয় বিশ্ববিদ্যালয় ও কলেজ নোটিশ বোর্ড</span>
           </div>
 
           <div className="inline-flex items-center space-x-2 px-4 py-2 bg-slate-800/80 border border-slate-700/80 rounded-xl text-xs text-slate-200 font-medium">

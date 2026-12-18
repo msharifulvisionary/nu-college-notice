@@ -899,6 +899,112 @@ async function handleUpdateSettings(request: Request, env: Env): Promise<Respons
   });
 }
 
+// শুধুমাত্র Bot Token ব্যবহার করে বটটি সক্রিয় আছে কিনা যাচাই (Telegram getMe)
+async function handleVerifyTelegramBot(request: Request, env: Env): Promise<Response> {
+  let providedToken = '';
+  try {
+    const body = (await request.json()) as { bot_token?: unknown };
+    if (body && typeof body.bot_token === 'string') {
+      const cleaned = body.bot_token.trim();
+      if (cleaned && !cleaned.startsWith('****')) {
+        providedToken = cleaned;
+      }
+    }
+  } catch {
+    // খালি বডি থাকলে ডাটাবেজের সেভ করা টোকেন দিয়ে যাচাই করা হবে
+  }
+
+  let tokenToCheck = providedToken;
+  if (!tokenToCheck) {
+    const settings = await fetchTelegramSettings(env);
+    if (!settings.ok) {
+      return jsonResponse({ ok: false, active: false, error: settings.errorMessage }, 500);
+    }
+    tokenToCheck = settings.botToken;
+  }
+
+  if (!tokenToCheck) {
+    return jsonResponse(
+      {
+        ok: false,
+        active: false,
+        error: 'যাচাই করার জন্য কোনো Telegram Bot Token পাওয়া যায়নি। বক্সে টোকেন লিখুন বা আগে সেভ করুন।',
+      },
+      400
+    );
+  }
+
+  if (!/^\d{5,}:[A-Za-z0-9_-]{20,}$/.test(tokenToCheck)) {
+    return jsonResponse(
+      {
+        ok: false,
+        active: false,
+        error: 'Bot Token-এর ফরম্যাট সঠিক নয় (সাধারণত 123456789:ABC... এমন হয়)।',
+      },
+      400
+    );
+  }
+
+  try {
+    const tgRes = await fetch(`https://api.telegram.org/bot${tokenToCheck}/getMe`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const tgData = (await tgRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: {
+        id: number;
+        is_bot?: boolean;
+        first_name?: string;
+        username?: string;
+        can_join_groups?: boolean;
+        can_read_all_group_messages?: boolean;
+        supports_inline_queries?: boolean;
+      };
+    };
+
+    if (!tgRes.ok || !tgData.ok || !tgData.result) {
+      const reason =
+        tgRes.status === 401 || tgRes.status === 404
+          ? 'এই Bot Token-টি সঠিক নয় অথবা বটটি বন্ধ/রদ করা হয়েছে।'
+          : tgData.description || `টেলিগ্রাম বট যাচাই ব্যর্থ হয়েছে (HTTP ${tgRes.status})।`;
+      return jsonResponse({ ok: false, active: false, error: reason }, 200);
+    }
+
+    const bot = tgData.result;
+    const displayName = bot.first_name || 'Telegram Bot';
+    const username = bot.username || '';
+
+    return jsonResponse({
+      ok: true,
+      active: true,
+      bot: {
+        id: bot.id,
+        first_name: displayName,
+        username,
+        can_join_groups: bot.can_join_groups,
+        can_read_all_group_messages: bot.can_read_all_group_messages,
+        supports_inline_queries: bot.supports_inline_queries,
+      },
+      message: username
+        ? `বটটি সম্পূর্ণ সক্রিয় আছে! (${displayName} — @${username})`
+        : `বটটি সম্পূর্ণ সক্রিয় আছে! (${displayName})`,
+    });
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return jsonResponse(
+      {
+        ok: false,
+        active: false,
+        error: `টেলিগ্রাম API-এর সাথে সংযোগ করা যায়নি (${errMsg})।`,
+      },
+      502
+    );
+  }
+}
+
 async function handleTelegramTest(request: Request, env: Env): Promise<Response> {
   let customMessage = '';
   let overrideChatId = '';
@@ -4285,9 +4391,14 @@ export default {
             return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
           }
 
-          // ৬. টেলিগ্রাম টেস্ট মেসেজ পাঠানো
+          // ৬. টেলিগ্রাম টেস্ট মেসেজ পাঠানো ও শুধু বট টোকেন যাচাই
           if (pathname === '/api/admin/telegram-test') {
             if (request.method === 'POST') return await handleTelegramTest(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          if (pathname === '/api/admin/telegram-verify') {
+            if (request.method === 'POST') return await handleVerifyTelegramBot(request, env);
             return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
           }
 

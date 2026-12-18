@@ -5,6 +5,7 @@ import {
   College,
   CollegePayload,
   ScanLogsResponse,
+  TelegramBotVerifyResponse,
   TelegramSettingsResponse,
   TelegramWebhookStatus,
   TestRunRecord,
@@ -195,6 +196,22 @@ export async function sendAdminTelegramTest(
     {
       method: 'POST',
       body: JSON.stringify(body),
+    },
+    onUnauthorized
+  );
+}
+
+export async function verifyAdminTelegramBot(
+  botToken?: string,
+  onUnauthorized?: UnauthorizedHandler
+): Promise<TelegramBotVerifyResponse> {
+  return adminRequest<TelegramBotVerifyResponse>(
+    '/api/admin/telegram-verify',
+    {
+      method: 'POST',
+      body: JSON.stringify(
+        botToken && botToken.trim() ? { bot_token: botToken.trim() } : {}
+      ),
     },
     onUnauthorized
   );

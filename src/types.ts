@@ -59,6 +59,21 @@ export interface TelegramSettingsResponse {
   message?: string;
 }
 
+export interface TelegramBotVerifyResponse {
+  ok: boolean;
+  active: boolean;
+  message?: string;
+  error?: string;
+  bot?: {
+    id: number;
+    first_name: string;
+    username: string;
+    can_join_groups?: boolean;
+    can_read_all_group_messages?: boolean;
+    supports_inline_queries?: boolean;
+  };
+}
+
 export interface AdminBroadcastPayload {
   message: string;
   image_url?: string;

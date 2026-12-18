@@ -8,6 +8,7 @@ import { AddCollegeModal } from './components/AddCollegeModal';
 import { NoticeHistory } from './components/NoticeHistory';
 import { TelegramTester } from './components/TelegramTester';
 import { ScanLogsTab } from './components/ScanLogsTab';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   AdminBroadcastPayload,
   AutomationStatusResponse,
@@ -33,6 +34,7 @@ import {
   fetchAdminSettings,
   saveAdminSettings,
   sendAdminTelegramTest,
+  verifyAdminTelegramBot,
   sendAdminDailyDigest,
   sendAdminBroadcast,
   triggerAdminScanAll,
@@ -577,6 +579,11 @@ export default function App() {
     [handleUnauthorized]
   );
 
+  const handleVerifyBotToken = useCallback(
+    (botToken?: string) => verifyAdminTelegramBot(botToken, handleUnauthorized),
+    [handleUnauthorized]
+  );
+
   const handleSendDailyDigest = useCallback(
     () => sendAdminDailyDigest(handleUnauthorized),
     [handleUnauthorized]
@@ -617,6 +624,7 @@ export default function App() {
           onClose={() => setIsLoginModalOpen(false)}
           onLoginSuccess={handleLoginSuccess}
         />
+        <OfflineIndicator />
       </>
     );
   }
@@ -632,14 +640,17 @@ export default function App() {
 
   if (!isAdminLoggedIn) {
     return (
-      <AdminLoginModal
-        variant="page"
-        isOpen={true}
-        onClose={() => navigateView('home')}
-        onLoginSuccess={handleLoginSuccess}
-        initialMessage={authNotice}
-        onBackToHome={() => navigateView('home')}
-      />
+      <>
+        <AdminLoginModal
+          variant="page"
+          isOpen={true}
+          onClose={() => navigateView('home')}
+          onLoginSuccess={handleLoginSuccess}
+          initialMessage={authNotice}
+          onBackToHome={() => navigateView('home')}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -794,6 +805,7 @@ export default function App() {
             onLoadSettings={handleLoadTelegramSettings}
             onSaveSettings={handleSaveTelegramSettings}
             onTestTelegram={handleSendTelegramTest}
+            onVerifyBotToken={handleVerifyBotToken}
             onSendDailyDigest={handleSendDailyDigest}
             onSendBroadcast={handleSendBroadcast}
             onLoadWebhookStatus={handleLoadWebhookStatus}
@@ -811,6 +823,7 @@ export default function App() {
         }}
         onSaveCollege={handleSaveCollege}
       />
+      <OfflineIndicator />
     </div>
   );
 }

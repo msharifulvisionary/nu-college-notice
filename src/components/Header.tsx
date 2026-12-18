@@ -1,6 +1,7 @@
 import React from 'react';
 import { Bell, RefreshCw, Home, LogOut, ShieldCheck, Zap } from 'lucide-react';
 import { SystemStatus } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   status: SystemStatus | null;
@@ -46,7 +47,8 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Quick Actions */}
           <div className="flex items-center space-x-1.5 sm:space-x-3">
-            
+            <PWAInstallButton compact />
+
             {/* Go to Public Home */}
             {onGoToHome && (
               <button

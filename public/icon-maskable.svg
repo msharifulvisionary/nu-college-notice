@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="noticeMaskBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="55%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#noticeMaskBg)"/>
+  <g transform="translate(82 82) scale(0.68)">
+    <rect x="128" y="116" width="224" height="288" rx="34" fill="#FFFFFF"/>
+    <rect x="164" y="160" width="112" height="22" rx="11" fill="#059669"/>
+    <rect x="164" y="210" width="152" height="18" rx="9" fill="#A7F3D0"/>
+    <rect x="164" y="248" width="128" height="18" rx="9" fill="#A7F3D0"/>
+    <rect x="164" y="286" width="140" height="18" rx="9" fill="#D1FAE5"/>
+    <rect x="164" y="332" width="76" height="24" rx="12" fill="#10B981"/>
+    <circle cx="352" cy="146" r="66" fill="#059669"/>
+    <circle cx="352" cy="146" r="54" fill="#F59E0B"/>
+    <path d="M352 112C334.3 112 320 126.3 320 144V162L311 171V176H393V171L384 162V144C384 126.3 369.7 112 352 112Z" fill="#FFFFFF"/>
+    <path d="M339 182C339 189.2 344.8 195 352 195C359.2 195 365 189.2 365 182H339Z" fill="#FEF3C7"/>
+  </g>
+</svg>
