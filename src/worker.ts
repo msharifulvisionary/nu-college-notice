@@ -365,6 +365,80 @@ async function verifyAdminRequest(
   }
 }
 
+async function handleAdminLoginFallback(request: Request, env: Env): Promise<Response> {
+  const baseUrl = getCleanSupabaseUrl(env);
+  const serviceKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const adminEmail = (env.ADMIN_EMAIL || '').trim().toLowerCase();
+
+  if (!baseUrl || !serviceKey || !adminEmail) {
+    return jsonResponse(
+      { error: 'সার্ভারে Supabase Worker সিক্রেট (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY / ADMIN_EMAIL) সেট করা নেই।' },
+      500
+    );
+  }
+
+  const parsed = await parseJsonBody<{ email?: unknown; password?: unknown }>(request);
+  if (parsed.errorResponse || !parsed.data) return parsed.errorResponse as Response;
+
+  const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim() : '';
+  const password = typeof parsed.data.password === 'string' ? parsed.data.password : '';
+  if (!email || !password) {
+    return jsonResponse({ error: 'ইমেইল ও পাসওয়ার্ড অবশ্যই দিতে হবে।' }, 400);
+  }
+
+  if (email.toLowerCase() !== adminEmail) {
+    return jsonResponse({ error: 'এই ইমেইলের এডমিন লগইনের অনুমতি নেই।' }, 403);
+  }
+
+  try {
+    const authRes = await fetch(`${baseUrl}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: {
+        apikey: serviceKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email, password }),
+    });
+
+    const authJson = (await authRes.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      expires_at?: number;
+      token_type?: string;
+      user?: { id?: string; email?: string };
+      error_description?: string;
+      msg?: string;
+      error?: string;
+    };
+
+    if (!authRes.ok || !authJson.access_token) {
+      const errText = authJson.error_description || authJson.msg || authJson.error || '';
+      return jsonResponse(
+        {
+          error:
+            errText.toLowerCase().includes('invalid login')
+              ? 'ভুল ইমেইল অথবা পাসওয়ার্ড! সঠিক তথ্য দিয়ে চেষ্টা করুন।'
+              : errText || 'লগইন যাচাই করা যায়নি।',
+        },
+        authRes.status >= 400 && authRes.status < 500 ? 401 : 502
+      );
+    }
+
+    return jsonResponse({
+      access_token: authJson.access_token,
+      refresh_token: authJson.refresh_token || '',
+      expires_in: authJson.expires_in || 3600,
+      expires_at: authJson.expires_at || Math.floor(Date.now() / 1000) + 3600,
+      token_type: authJson.token_type || 'bearer',
+      user: authJson.user || { email },
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return jsonResponse({ error: `Supabase Auth সার্ভারের সাথে সংযোগ ব্যর্থ: ${msg}` }, 502);
+  }
+}
+
 // ============================================================================
 // সেটিংস টেবিল থেকে টেলিগ্রাম বট টোকেন ও চ্যাট আইডি পড়ার হেল্পার
 // ============================================================================
@@ -425,6 +499,63 @@ async function handleGetColleges(env: Env): Promise<Response> {
   }
 
   return jsonResponse({ colleges: res.data || [] });
+}
+
+async function handleGetPublicData(env: Env): Promise<Response> {
+  const [collegesRes, noticesRes] = await Promise.all([
+    supabaseRest<CollegeRecord[]>(
+      env,
+      'colleges?select=id,name,notice_url,is_active,last_checked_at,last_status,created_at&order=created_at.desc'
+    ),
+    supabaseRest<Array<Record<string, unknown> & { colleges?: { name?: string } | null }>>(
+      env,
+      'notices?select=id,college_id,title,link,date,published_at,notified,created_at,colleges(name)&order=published_at.desc.nullslast,created_at.desc&limit=100'
+    ),
+  ]);
+
+  if (!collegesRes.ok) {
+    return jsonResponse(
+      { error: `পাবলিক ডাটা লোড করতে সমস্যা হয়েছে: ${collegesRes.errorMessage}` },
+      collegesRes.status >= 400 ? collegesRes.status : 500
+    );
+  }
+
+  let noticesRaw = noticesRes.data || [];
+  if (!noticesRes.ok && (noticesRes.errorMessage || '').toLowerCase().includes('published_at')) {
+    const fallbackRes = await supabaseRest<
+      Array<Record<string, unknown> & { colleges?: { name?: string } | null }>
+    >(
+      env,
+      'notices?select=id,college_id,title,link,date,notified,created_at,colleges(name)&order=created_at.desc&limit=100'
+    );
+    if (fallbackRes.ok && fallbackRes.data) {
+      noticesRaw = fallbackRes.data;
+    }
+  } else if (!noticesRes.ok) {
+    return jsonResponse(
+      { error: `নোটিশ লোড করতে সমস্যা হয়েছে: ${noticesRes.errorMessage}` },
+      noticesRes.status >= 400 ? noticesRes.status : 500
+    );
+  }
+
+  const notices = noticesRaw.map((item) => ({
+    ...item,
+    college_name: item.colleges?.name || 'Govt. College',
+  }));
+
+  return new Response(
+    JSON.stringify({
+      colleges: collegesRes.data || [],
+      notices,
+    }),
+    {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=60',
+      },
+    }
+  );
 }
 
 async function handleCreateCollege(request: Request, env: Env): Promise<Response> {
@@ -4039,145 +4170,166 @@ export default {
 
     // শুধুমাত্র /api/* রুটগুলো Worker নিজে হ্যান্ডেল করবে
     if (pathname.startsWith('/api/')) {
-      // পাবলিক ও এডমিন নোটিশ প্রিভিউ (PDF/ইমেজ/টেক্সট ডিটেকশন)
-      if (pathname === '/api/notice-preview') {
-        if (request.method !== 'GET') {
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+      try {
+        // পাবলিক হোমপেজ ডাটা ফলব্যাক (কলেজ ও সাম্প্রতিক নোটিশ)
+        if (pathname === '/api/public/data') {
+          if (request.method !== 'GET') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          return await handleGetPublicData(env);
         }
-        return handleNoticePreview(request, env);
+
+        // এডমিন লগইন ফলব্যাক (যদি ব্রাউজার থেকে সরাসরি Supabase সংযোগ না পায়)
+        if (pathname === '/api/auth/login') {
+          if (request.method !== 'POST') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          return await handleAdminLoginFallback(request, env);
+        }
+
+        // পাবলিক ও এডমিন নোটিশ প্রিভিউ (PDF/ইমেজ/টেক্সট ডিটেকশন)
+        if (pathname === '/api/notice-preview') {
+          if (request.method !== 'GET') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          return await handleNoticePreview(request, env);
+        }
+
+        // পাবলিক ও এডমিন মিডিয়া প্রক্সি (ফোনে ইনলাইন প্রিভিউ ও সরাসরি ডাউনলোড)
+        if (pathname === '/api/media-proxy') {
+          if (request.method !== 'GET') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          return await handleMediaProxy(request);
+        }
+
+        // টেলিগ্রাম বট ইন্টারেক্টিভ Webhook (/latest, /notice, /colleges, /help)
+        if (pathname === '/api/telegram/webhook') {
+          if (request.method !== 'POST') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          return await handleTelegramWebhook(request, env);
+        }
+
+        // অপশনাল External Cron Webhook (যেমন cron-job.org ব্যাকআপের জন্য)
+        if (pathname === '/api/cron/scan') {
+          if (request.method !== 'POST' && request.method !== 'GET') {
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+          const expectedSecret = (env.CRON_SECRET || '').trim();
+          if (!expectedSecret) {
+            return jsonResponse({ error: 'CRON_SECRET কনফিগার করা নেই।' }, 503);
+          }
+          const authHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+          const querySecret = (url.searchParams.get('secret') || '').trim();
+          if (authHeader !== expectedSecret && querySecret !== expectedSecret) {
+            return jsonResponse({ error: 'অননুমোদিত Cron অনুরোধ।' }, 401);
+          }
+          const cronResult = await triggerScheduledAutoScan(env, 'external_cron');
+          return jsonResponse(cronResult, cronResult.triggered ? 202 : 200);
+        }
+
+        // সব /api/admin/* রুটের জন্য এডমিন প্রমাণীকরণ বাধ্যতামূলক
+        if (pathname.startsWith('/api/admin/')) {
+          const auth = await verifyAdminRequest(request, env);
+          if (auth.errorResponse) return auth.errorResponse;
+
+          // ১. কলেজ তালিকা পড়া ও নতুন কলেজ যোগ করা
+          if (pathname === '/api/admin/colleges') {
+            if (request.method === 'GET') return await handleGetColleges(env);
+            if (request.method === 'POST') return await handleCreateCollege(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ২. নির্দিষ্ট কলেজের ২০টি নোটিশ বেসলাইন সিঙ্ক করা
+          const baselineMatch = pathname.match(/^\/api\/admin\/colleges\/([^/]+)\/sync-baseline$/);
+          if (baselineMatch) {
+            const collegeId = decodeURIComponent(baselineMatch[1]);
+            if (request.method === 'POST') return await handleTriggerCollegeBaseline(env, collegeId);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৩. নির্দিষ্ট কলেজ আপডেট (PATCH) বা ডিলিট (DELETE)
+          const collegeIdMatch = pathname.match(/^\/api\/admin\/colleges\/([^/]+)$/);
+          if (collegeIdMatch) {
+            const collegeId = decodeURIComponent(collegeIdMatch[1]);
+            if (request.method === 'PATCH') return await handleUpdateCollege(request, env, collegeId);
+            if (request.method === 'DELETE') return await handleDeleteCollege(env, collegeId);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৪. টেলিগ্রাম সেটিংস পড়া ও সেভ করা
+          if (pathname === '/api/admin/settings') {
+            if (request.method === 'GET') return await handleGetSettings(env);
+            if (request.method === 'PUT') return await handleUpdateSettings(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৫. অটো-স্ক্যান ও ক্রন স্ট্যাটাস পড়া ও পরিবর্তন করা
+          if (pathname === '/api/admin/automation') {
+            if (request.method === 'GET') return await handleGetAutomation(env);
+            if (request.method === 'PUT') return await handleUpdateAutomation(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৫খ. হেলথ ও স্ক্যান হিস্ট্রি লগ পড়া
+          if (pathname === '/api/admin/scan-logs') {
+            if (request.method === 'GET') return await handleGetScanLogs(env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৫গ. টেলিগ্রাম ইন্টারেক্টিভ বট কমান্ড Webhook অবস্থা ও রেজিস্ট্রেশন
+          if (pathname === '/api/admin/telegram-webhook') {
+            if (request.method === 'GET') return await handleGetTelegramWebhook(request, env);
+            if (request.method === 'POST') return await handleRegisterTelegramWebhook(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৬. টেলিগ্রাম টেস্ট মেসেজ পাঠানো
+          if (pathname === '/api/admin/telegram-test') {
+            if (request.method === 'POST') return await handleTelegramTest(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৬খ. এডমিন ম্যানুয়াল ব্রডকাস্ট প্যানেল (সব গ্রুপ/চ্যানেলে এক ক্লিকে ঘোষণা)
+          if (pathname === '/api/admin/broadcast') {
+            if (request.method === 'POST') return await handleAdminBroadcast(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৭. ডেইলি ডাইজেস্ট রিপোর্ট পাঠানো
+          if (pathname === '/api/admin/daily-digest') {
+            if (request.method === 'POST') return await handleSendDailyDigest(env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৮. সব সক্রিয় কলেজ একসাথে এখনই স্ক্যান করা
+          if (pathname === '/api/admin/scan-all') {
+            if (request.method === 'POST') return await handleTriggerScanAll(env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ৯. নির্দিষ্ট কলেজের জন্য টেস্ট রান শুরু করা
+          if (pathname === '/api/admin/test-run') {
+            if (request.method === 'POST') return await handleTriggerTestRun(request, env);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+
+          // ১০. নির্দিষ্ট টেস্ট/বেসলাইন রানের ফলাফল পোল করা
+          const testRunIdMatch = pathname.match(/^\/api\/admin\/test-run\/([^/]+)$/);
+          if (testRunIdMatch) {
+            const runId = decodeURIComponent(testRunIdMatch[1]);
+            if (request.method === 'GET') return await handleGetTestRun(env, runId);
+            return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
+          }
+        }
+
+        // অজানা /api/* রুটের জন্য ৪0৪ JSON রেসপন্স
+        return jsonResponse({ error: 'অনুরোধকৃত API এন্ডপয়েন্ট পাওয়া যায়নি।' }, 404);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResponse({ error: `Worker API অভ্যন্তরীণ ত্রুটি: ${msg}` }, 500);
       }
-
-      // পাবলিক ও এডমিন মিডিয়া প্রক্সি (ফোনে ইনলাইন প্রিভিউ ও সরাসরি ডাউনলোড)
-      if (pathname === '/api/media-proxy') {
-        if (request.method !== 'GET') {
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-        return handleMediaProxy(request);
-      }
-
-      // টেলিগ্রাম বট ইন্টারেক্টিভ Webhook (/latest, /notice, /colleges, /help)
-      if (pathname === '/api/telegram/webhook') {
-        if (request.method !== 'POST') {
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-        return handleTelegramWebhook(request, env);
-      }
-
-      // অপশনাল External Cron Webhook (যেমন cron-job.org ব্যাকআপের জন্য)
-      if (pathname === '/api/cron/scan') {
-        if (request.method !== 'POST' && request.method !== 'GET') {
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-        const expectedSecret = (env.CRON_SECRET || '').trim();
-        if (!expectedSecret) {
-          return jsonResponse({ error: 'CRON_SECRET কনফিগার করা নেই।' }, 503);
-        }
-        const authHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
-        const querySecret = (url.searchParams.get('secret') || '').trim();
-        if (authHeader !== expectedSecret && querySecret !== expectedSecret) {
-          return jsonResponse({ error: 'অননুমোদিত Cron অনুরোধ।' }, 401);
-        }
-        const cronResult = await triggerScheduledAutoScan(env, 'external_cron');
-        return jsonResponse(cronResult, cronResult.triggered ? 202 : 200);
-      }
-
-      // সব /api/admin/* রুটের জন্য এডমিন প্রমাণীকরণ বাধ্যতামূলক
-      if (pathname.startsWith('/api/admin/')) {
-        const auth = await verifyAdminRequest(request, env);
-        if (auth.errorResponse) return auth.errorResponse;
-
-        // ১. কলেজ তালিকা পড়া ও নতুন কলেজ যোগ করা
-        if (pathname === '/api/admin/colleges') {
-          if (request.method === 'GET') return handleGetColleges(env);
-          if (request.method === 'POST') return handleCreateCollege(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ২. নির্দিষ্ট কলেজের ২০টি নোটিশ বেসলাইন সিঙ্ক করা
-        const baselineMatch = pathname.match(/^\/api\/admin\/colleges\/([^/]+)\/sync-baseline$/);
-        if (baselineMatch) {
-          const collegeId = decodeURIComponent(baselineMatch[1]);
-          if (request.method === 'POST') return handleTriggerCollegeBaseline(env, collegeId);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৩. নির্দিষ্ট কলেজ আপডেট (PATCH) বা ডিলিট (DELETE)
-        const collegeIdMatch = pathname.match(/^\/api\/admin\/colleges\/([^/]+)$/);
-        if (collegeIdMatch) {
-          const collegeId = decodeURIComponent(collegeIdMatch[1]);
-          if (request.method === 'PATCH') return handleUpdateCollege(request, env, collegeId);
-          if (request.method === 'DELETE') return handleDeleteCollege(env, collegeId);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৪. টেলিগ্রাম সেটিংস পড়া ও সেভ করা
-        if (pathname === '/api/admin/settings') {
-          if (request.method === 'GET') return handleGetSettings(env);
-          if (request.method === 'PUT') return handleUpdateSettings(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৫. অটো-স্ক্যান ও ক্রন স্ট্যাটাস পড়া ও পরিবর্তন করা
-        if (pathname === '/api/admin/automation') {
-          if (request.method === 'GET') return handleGetAutomation(env);
-          if (request.method === 'PUT') return handleUpdateAutomation(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৫খ. হেলথ ও স্ক্যান হিস্ট্রি লগ পড়া
-        if (pathname === '/api/admin/scan-logs') {
-          if (request.method === 'GET') return handleGetScanLogs(env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৫গ. টেলিগ্রাম ইন্টারেক্টিভ বট কমান্ড Webhook অবস্থা ও রেজিস্ট্রেশন
-        if (pathname === '/api/admin/telegram-webhook') {
-          if (request.method === 'GET') return handleGetTelegramWebhook(request, env);
-          if (request.method === 'POST') return handleRegisterTelegramWebhook(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৬. টেলিগ্রাম টেস্ট মেসেজ পাঠানো
-        if (pathname === '/api/admin/telegram-test') {
-          if (request.method === 'POST') return handleTelegramTest(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৬খ. এডমিন ম্যানুয়াল ব্রডকাস্ট প্যানেল (সব গ্রুপ/চ্যানেলে এক ক্লিকে ঘোষণা)
-        if (pathname === '/api/admin/broadcast') {
-          if (request.method === 'POST') return handleAdminBroadcast(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৭. ডেইলি ডাইজেস্ট রিপোর্ট পাঠানো
-        if (pathname === '/api/admin/daily-digest') {
-          if (request.method === 'POST') return handleSendDailyDigest(env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৮. সব সক্রিয় কলেজ একসাথে এখনই স্ক্যান করা
-        if (pathname === '/api/admin/scan-all') {
-          if (request.method === 'POST') return handleTriggerScanAll(env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ৯. নির্দিষ্ট কলেজের জন্য টেস্ট রান শুরু করা
-        if (pathname === '/api/admin/test-run') {
-          if (request.method === 'POST') return handleTriggerTestRun(request, env);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-
-        // ১০. নির্দিষ্ট টেস্ট/বেসলাইন রানের ফলাফল পোল করা
-        const testRunIdMatch = pathname.match(/^\/api\/admin\/test-run\/([^/]+)$/);
-        if (testRunIdMatch) {
-          const runId = decodeURIComponent(testRunIdMatch[1]);
-          if (request.method === 'GET') return handleGetTestRun(env, runId);
-          return jsonResponse({ error: 'এই HTTP মেথড অনুমোদিত নয়।' }, 405);
-        }
-      }
-
-      // অজানা /api/* রুটের জন্য ৪0৪ JSON রেসপন্স
-      return jsonResponse({ error: 'অনুরোধকৃত API এন্ডপয়েন্ট পাওয়া যায়নি।' }, 404);
     }
 
     // বাকি সব রিকোয়েস্ট Static Assets (SPA) থেকে পরিবেশন করা হবে

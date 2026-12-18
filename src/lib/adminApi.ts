@@ -41,9 +41,20 @@ async function adminRequest<T>(
     throw new Error(`সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে: ${msg}`);
   }
 
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const rawText = await response.text();
   let parsed: Record<string, unknown> = {};
   if (rawText) {
+    const looksLikeHtml =
+      contentType.includes('text/html') || /^\s*<!doctype|^\s*<html/i.test(rawText);
+    if (looksLikeHtml) {
+      throw new Error(
+        response.ok
+          ? 'Backend Worker API (/api/admin/*) সক্রিয় নেই—সার্ভার JSON-এর বদলে HTML পেইজ দিয়েছে। অনুগ্রহ করে Cloudflare Pages-এর বদলে Cloudflare Workers (wrangler deploy) হিসেবে ডিপ্লয় করুন (অথবা প্রিভিউ নয়, লাইভ Worker ডোমেইন ব্যবহার করুন)।'
+          : `Backend API সার্ভার ত্রুটি (HTTP ${response.status})`
+      );
+    }
+
     try {
       parsed = JSON.parse(rawText) as Record<string, unknown>;
     } catch {

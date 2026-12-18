@@ -21,9 +21,7 @@ import {
   isSupabaseConfigured,
   supabase,
   getSupabaseUrl,
-  testSupabaseConnection,
-  fetchColleges,
-  fetchRecentNotices,
+  loadPublicPortalData,
   getAdminSession,
   signOutAdmin,
 } from './lib/supabase';
@@ -175,44 +173,44 @@ export default function App() {
     [navigateView]
   );
 
-  // Fetch public data directly from Supabase
+  // Fetch public data directly from Supabase (with automatic Worker fallback & graceful offline handling)
   const fetchPublicData = useCallback(async () => {
     setIsLoadingData(true);
     setDataError(null);
 
     try {
-      if (!isSupabaseConfigured) {
-        setStatus({
-          supabase_connected: false,
-          telegram_configured: false,
-          telegram_chat_id: 'Database Configured',
-          supabase_url: getSupabaseUrl(),
-          node_env: import.meta.env.MODE || 'production',
-        });
-        setDataError('Supabase সেটিংস পাওয়া যায়নি, Cloudflare এর Build variables চেক করুন');
-        return;
-      }
-
-      const [supabaseConnected, fetchedColleges, fetchedNotices] = await Promise.all([
-        testSupabaseConnection(),
-        fetchColleges(),
-        fetchRecentNotices(100),
-      ]);
+      const result = await loadPublicPortalData(100);
 
       setStatus({
-        supabase_connected: supabaseConnected,
-        telegram_configured: true,
-        telegram_chat_id: 'Database Configured',
+        supabase_connected: result.supabaseConnected,
+        telegram_configured: result.supabaseConnected,
+        telegram_chat_id: result.supabaseConnected ? 'Database Configured' : 'Disconnected',
         supabase_url: getSupabaseUrl(),
         node_env: import.meta.env.MODE || 'production',
       });
 
-      setColleges(fetchedColleges);
-      setNotices(fetchedNotices);
+      setColleges(result.colleges);
+      setNotices(result.notices);
+
+      if (result.errorMessage) {
+        console.warn('[Supabase] Unable to load public data:', result.errorMessage);
+        setDataError(result.errorMessage);
+      }
     } catch (err: unknown) {
-      console.error('Error loading application data from Supabase:', err);
-      const errMsg = err instanceof Error && err.message ? ` (${err.message})` : '';
-      setDataError(`Supabase থেকে ডাটা আনতে সমস্যা হয়েছে${errMsg}`);
+      const rawMsg = err instanceof Error ? err.message : '';
+      console.warn('[Supabase] Unexpected load failure:', rawMsg);
+      setStatus({
+        supabase_connected: false,
+        telegram_configured: false,
+        telegram_chat_id: 'Disconnected',
+        supabase_url: getSupabaseUrl(),
+        node_env: import.meta.env.MODE || 'production',
+      });
+      setDataError(
+        rawMsg
+          ? `Supabase থেকে ডাটা আনতে সমস্যা হয়েছে (${rawMsg})`
+          : 'Supabase থেকে ডাটা আনতে সমস্যা হয়েছে'
+      );
     } finally {
       setIsLoadingData(false);
     }
