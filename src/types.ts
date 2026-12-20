@@ -51,12 +51,26 @@ export interface Notice {
   created_at?: string;
 }
 
+export interface TelegramDiagnostics {
+  pending_notices_count: number;
+  auto_scan_enabled: boolean;
+  last_auto_scan_at: string | null;
+  last_auto_scan_status: string | null;
+  last_auto_scan_message: string | null;
+  last_daily_digest_date: string | null;
+  last_daily_digest_at: string | null;
+  last_daily_digest_status: string | null;
+  last_daily_digest_error: string | null;
+  has_github_secrets: boolean;
+}
+
 export interface TelegramSettingsResponse {
   telegram_bot_token_masked: string;
   has_telegram_bot_token: boolean;
   telegram_chat_id: string;
   telegram_thread_id?: number | null;
   message?: string;
+  diagnostics?: TelegramDiagnostics;
 }
 
 export interface TelegramBotVerifyResponse {
@@ -112,7 +126,9 @@ export interface CollegeScanLogEntry {
   status: 'ok' | 'error';
   new_notices: number;
   sent_count: number;
+  pending_notices?: number;
   error_message?: string | null;
+  telegram_error?: string | null;
 }
 
 export interface TestRunResult {
@@ -127,7 +143,9 @@ export interface TestRunResult {
   total_colleges?: number;
   new_notices?: number;
   sent_count?: number;
+  pending_notices?: number;
   failed_colleges?: number;
+  telegram_failed_colleges?: number;
   college_results?: CollegeScanLogEntry[];
   error?: {
     name?: string;

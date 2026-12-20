@@ -807,16 +807,52 @@ async function handleDeleteCollege(env: Env, id: string): Promise<Response> {
 // টেলিগ্রাম সেটিংস, টেস্ট মেসেজ ও ডেইলি ডাইজেস্ট হ্যান্ডলারসমূহ
 // ============================================================================
 async function handleGetSettings(env: Env): Promise<Response> {
-  const settings = await fetchTelegramSettings(env);
+  const [settings, diagRes, pendingRes] = await Promise.all([
+    fetchTelegramSettings(env),
+    supabaseRest<SettingRow[]>(
+      env,
+      'settings?key=in.(last_daily_digest_date,last_daily_digest_at,last_daily_digest_status,last_daily_digest_error,auto_scan_enabled,last_auto_scan_at,last_auto_scan_status,last_auto_scan_message)&select=key,value'
+    ),
+    supabaseRest<Array<{ id: string }>>(
+      env,
+      'notices?notified=eq.false&select=id&limit=100'
+    ),
+  ]);
+
   if (!settings.ok) {
     return jsonResponse({ error: settings.errorMessage }, 500);
   }
+
+  const diagMap = new Map<string, string>();
+  if (diagRes.ok && diagRes.data) {
+    for (const row of diagRes.data) {
+      diagMap.set(row.key, (row.value || '').trim());
+    }
+  }
+
+  const autoScanRaw = diagMap.get('auto_scan_enabled');
+  const autoScanEnabled = autoScanRaw ? autoScanRaw.toLowerCase() !== 'false' : true;
+  const hasGithubSecrets = Boolean(
+    (env.GITHUB_TOKEN || '').trim() && normalizeGithubRepo(env.GITHUB_REPO)
+  );
 
   return jsonResponse({
     telegram_bot_token_masked: maskSecretToken(settings.botToken),
     has_telegram_bot_token: Boolean(settings.botToken),
     telegram_chat_id: settings.chatId,
     telegram_thread_id: settings.threadId,
+    diagnostics: {
+      pending_notices_count: pendingRes.ok && pendingRes.data ? pendingRes.data.length : 0,
+      auto_scan_enabled: autoScanEnabled,
+      last_auto_scan_at: diagMap.get('last_auto_scan_at') || null,
+      last_auto_scan_status: diagMap.get('last_auto_scan_status') || null,
+      last_auto_scan_message: diagMap.get('last_auto_scan_message') || null,
+      last_daily_digest_date: diagMap.get('last_daily_digest_date') || null,
+      last_daily_digest_at: diagMap.get('last_daily_digest_at') || null,
+      last_daily_digest_status: diagMap.get('last_daily_digest_status') || null,
+      last_daily_digest_error: diagMap.get('last_daily_digest_error') || null,
+      has_github_secrets: hasGithubSecrets,
+    },
   });
 }
 
@@ -1211,32 +1247,78 @@ async function buildDailyDigestData(env: Env): Promise<{
   };
 }
 
-// এডমিন থেকে তাৎক্ষণিক আজকের ডেইলি ডাইজেস্ট পাঠানোর হ্যান্ডলার
-async function handleSendDailyDigest(env: Env): Promise<Response> {
+function getWorkerDhakaDateAndHour(date = new Date()): { dhakaDate: string; dhakaHour: number } {
+  const dhakaDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(date);
+  const hourStr = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    hour: '2-digit',
+    hourCycle: 'h23',
+  }).format(date);
+  const parsed = Number(hourStr);
+  return { dhakaDate, dhakaHour: Number.isFinite(parsed) ? parsed % 24 : 0 };
+}
+
+async function saveWorkerDigestDiagnostics(
+  env: Env,
+  status: 'sent' | 'error',
+  detail: string,
+  sentDate?: string
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const rows: SettingRow[] = [
+    { key: 'last_daily_digest_at', value: nowIso, updated_at: nowIso },
+    { key: 'last_daily_digest_status', value: status, updated_at: nowIso },
+    {
+      key: 'last_daily_digest_error',
+      value: status === 'error' ? detail.slice(0, 500) : '',
+      updated_at: nowIso,
+    },
+  ];
+  if (sentDate) {
+    rows.push({ key: 'last_daily_digest_date', value: sentDate, updated_at: nowIso });
+  }
+  await supabaseRest(env, 'settings?on_conflict=key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates',
+    body: rows,
+  });
+}
+
+async function sendDailyDigestInternal(
+  env: Env,
+  options: { markDateAlways: boolean }
+): Promise<{
+  ok: boolean;
+  sentCount: number;
+  error?: string;
+  summary?: { date?: string; active_colleges: number; total_notices_today: number };
+}> {
   const settings = await fetchTelegramSettings(env);
   if (!settings.ok) {
-    return jsonResponse({ ok: false, error: settings.errorMessage }, 500);
+    const errText = settings.errorMessage || 'সেটিংস টেবিল পড়া যায়নি।';
+    await saveWorkerDigestDiagnostics(env, 'error', errText);
+    return { ok: false, sentCount: 0, error: errText };
   }
 
   if (!settings.botToken || !settings.chatId) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: 'ডাটাবেজে Telegram Bot Token বা Chat ID সেভ করা নেই। আগে সেটিংস সেভ করুন।',
-      },
-      400
-    );
+    const errText = 'ডাটাবেজে Telegram Bot Token বা Chat ID সেভ করা নেই। আগে সেটিংস সেভ করুন।';
+    await saveWorkerDigestDiagnostics(env, 'error', errText);
+    return { ok: false, sentCount: 0, error: errText };
   }
 
   const digestData = await buildDailyDigestData(env);
   if (!digestData.ok || !digestData.text) {
-    return jsonResponse({ ok: false, error: digestData.error || 'ডাইজেস্ট তৈরি করা যায়নি।' }, 500);
+    const errText = digestData.error || 'ডাইজেস্ট তৈরি করা যায়নি।';
+    await saveWorkerDigestDiagnostics(env, 'error', errText);
+    return { ok: false, sentCount: 0, error: errText };
   }
 
   const digestText = digestData.text;
   const targets = parseWorkerTelegramTargets(settings.chatId, settings.threadId);
   if (targets.length === 0) {
-    return jsonResponse({ ok: false, error: 'সঠিক Telegram Chat ID পাওয়া যায়নি।' }, 400);
+    const errText = 'সঠিক Telegram Chat ID পাওয়া যায়নি।';
+    await saveWorkerDigestDiagnostics(env, 'error', errText);
+    return { ok: false, sentCount: 0, error: errText };
   }
 
   let sentCount = 0;
@@ -1257,6 +1339,7 @@ async function handleSendDailyDigest(env: Env): Promise<Response> {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
       });
 
       const tgData = (await tgRes.json().catch(() => ({}))) as {
@@ -1275,20 +1358,96 @@ async function handleSendDailyDigest(env: Env): Promise<Response> {
   }
 
   if (sentCount === 0) {
+    const errText = lastError || 'টেলিগ্রাম সংযোগে সমস্যা হয়েছে।';
+    await saveWorkerDigestDiagnostics(env, 'error', errText);
+    return { ok: false, sentCount: 0, error: errText };
+  }
+
+  const { dhakaDate, dhakaHour } = getWorkerDhakaDateAndHour();
+  const shouldMarkSentDate = options.markDateAlways || dhakaHour >= 21;
+  await saveWorkerDigestDiagnostics(
+    env,
+    'sent',
+    `Sent to ${sentCount} chat(s)`,
+    shouldMarkSentDate ? digestData.dhakaDate || dhakaDate : undefined
+  );
+
+  return {
+    ok: true,
+    sentCount,
+    summary: {
+      date: digestData.dhakaDate,
+      active_colleges: digestData.activeCollegesCount || 0,
+      total_notices_today: digestData.todayNoticesCount || 0,
+    },
+  };
+}
+
+// Cloudflare Worker Cron থেকে রাত ৯টা–১১:৫৯ BST-এর মধ্যে ডেইলি ডাইজেস্ট পাঠানোর ব্যাকআপ হ্যান্ডলার
+// (GitHub Actions দেরিতে চললেও বা অটো-স্ক্যান বন্ধ থাকলেও ডেইলি ডাইজেস্ট মিস হবে না)
+async function maybeSendDailyDigestFromWorker(env: Env): Promise<{
+  sent: boolean;
+  reason: string;
+}> {
+  const { dhakaDate, dhakaHour } = getWorkerDhakaDateAndHour();
+  if (dhakaHour < 21 || dhakaHour > 23) {
+    return { sent: false, reason: 'outside_window' };
+  }
+
+  const stateRes = await supabaseRest<SettingRow[]>(
+    env,
+    'settings?key=in.(last_daily_digest_date,last_daily_digest_attempt_at)&select=key,value'
+  );
+
+  let lastDigestDate = '';
+  let lastAttemptAt = '';
+  if (stateRes.ok && stateRes.data) {
+    for (const row of stateRes.data) {
+      if (row.key === 'last_daily_digest_date') lastDigestDate = (row.value || '').trim();
+      if (row.key === 'last_daily_digest_attempt_at') lastAttemptAt = (row.value || '').trim();
+    }
+  }
+
+  if (lastDigestDate === dhakaDate) {
+    return { sent: false, reason: 'already_sent_today' };
+  }
+
+  // GitHub Actions বা পূর্বের রান গত ৫ মিনিটের মধ্যে শুরু করে থাকলে ডুপ্লিকেট এড়ানো হবে
+  if (lastAttemptAt) {
+    const attemptMs = Date.parse(lastAttemptAt);
+    if (!Number.isNaN(attemptMs) && Date.now() - attemptMs < 5 * 60 * 1000) {
+      return { sent: false, reason: 'attempt_in_progress' };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  await supabaseRest(env, 'settings?on_conflict=key', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates',
+    body: [{ key: 'last_daily_digest_attempt_at', value: nowIso, updated_at: nowIso }],
+  });
+
+  const result = await sendDailyDigestInternal(env, { markDateAlways: true });
+  return {
+    sent: result.ok,
+    reason: result.ok ? 'sent' : result.error || 'send_failed',
+  };
+}
+
+// এডমিন থেকে তাৎক্ষণিক আজকের ডেইলি ডাইজেস্ট পাঠানোর হ্যান্ডলার
+async function handleSendDailyDigest(env: Env): Promise<Response> {
+  const result = await sendDailyDigestInternal(env, { markDateAlways: false });
+  if (!result.ok) {
     return jsonResponse(
-      { ok: false, error: lastError || 'টেলিগ্রাম সংযোগে সমস্যা হয়েছে।' },
+      { ok: false, error: result.error || 'টেলিগ্রাম সংযোগে সমস্যা হয়েছে।' },
       400
     );
   }
 
   return jsonResponse({
     ok: true,
-    message: `আজকের ডেইলি ডাইজেস্ট (${digestData.todayNoticesCount || 0} টি নোটিশ) সফলভাবে ${sentCount}টি টেলিগ্রাম চ্যাট/টপিকে পাঠানো হয়েছে!`,
-    summary: {
-      date: digestData.dhakaDate,
-      active_colleges: digestData.activeCollegesCount || 0,
-      total_notices_today: digestData.todayNoticesCount || 0,
-    },
+    message: `আজকের ডেইলি ডাইজেস্ট (${result.summary?.total_notices_today || 0} টি নোটিশ) সফলভাবে ${result.sentCount}টি টেলিগ্রাম চ্যাট/টপিকে পাঠানো হয়েছে!`,
+    summary: result.summary,
   });
 }
 
@@ -4452,6 +4611,11 @@ export default {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void }
   ): Promise<void> {
-    ctx.waitUntil(triggerScheduledAutoScan(env, 'cloudflare_cron'));
+    ctx.waitUntil(
+      Promise.allSettled([
+        triggerScheduledAutoScan(env, 'cloudflare_cron'),
+        maybeSendDailyDigestFromWorker(env),
+      ])
+    );
   },
 };

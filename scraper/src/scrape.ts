@@ -1401,9 +1401,10 @@ function resolveCollegeTelegramTargets(
     typeof college.telegram_thread_id === 'number' && college.telegram_thread_id > 0
       ? college.telegram_thread_id
       : undefined;
-  const effectiveThreadFallback = collegeThreadId ?? globalConfig.telegramThreadId ?? undefined;
 
-  const customTargets = parseTelegramTargets(college.telegram_chat_id, effectiveThreadFallback);
+  // কাস্টম Chat ID দেওয়া থাকলে কখনোই ডিফল্ট global telegramThreadId সেখানে পাঠানো হবে না,
+  // কারণ ভিন্ন গ্রুপ/চ্যানেলে ওই Topic ID না থাকায় Telegram "message thread not found" এরর দেয়।
+  const customTargets = parseTelegramTargets(college.telegram_chat_id, collegeThreadId);
   if (customTargets.length > 0) {
     return customTargets.map((t) => ({
       botToken: globalConfig.botToken,
@@ -1414,7 +1415,8 @@ function resolveCollegeTelegramTargets(
 
   // যদি কাস্টম Chat ID না দেওয়া থাকে কিন্তু কলেজের Topic ID দেওয়া থাকে,
   // তাহলে ডিফল্ট সুপারগ্রুপ Chat ID-র ওই নির্দিষ্ট টপিকে মেসেজ যাবে
-  const globalTargets = parseTelegramTargets(globalConfig.chatId, effectiveThreadFallback);
+  const globalThreadFallback = collegeThreadId ?? globalConfig.telegramThreadId ?? undefined;
+  const globalTargets = parseTelegramTargets(globalConfig.chatId, globalThreadFallback);
   return globalTargets.map((t) => ({
     botToken: globalConfig.botToken,
     chatId: t.chatId,
@@ -1451,9 +1453,10 @@ async function sendTelegramTextMessage(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
     });
 
-    const data = (await res.json()) as { ok?: boolean; description?: string };
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.description || `HTTP ${res.status}` };
     }
@@ -2038,8 +2041,9 @@ async function sendTelegramMultipartMedia(
     const tgRes = await fetch(`https://api.telegram.org/bot${target.botToken}/${method}`, {
       method: 'POST',
       body: formData,
+      signal: AbortSignal.timeout(30000),
     });
-    const tgJson = (await tgRes.json()) as { ok?: boolean; description?: string };
+    const tgJson = (await tgRes.json().catch(() => ({}))) as { ok?: boolean; description?: string };
     if (tgRes.ok && tgJson.ok) {
       return { ok: true };
     }
@@ -2132,8 +2136,12 @@ async function sendNoticeWithAttachmentSupport(
 
   let anyOk = false;
   let lastDeliveryType: 'pdf' | 'photo' | 'text' = 'text';
-  let lastError: string | undefined;
+  const errors: string[] = [];
   const sentChatIds: string[] = [];
+
+  if (targets.length === 0) {
+    errors.push('Telegram Bot Token বা Chat ID কনফিগার করা নেই');
+  }
 
   for (const target of targets) {
     const res = await deliverPreparedNoticeToTarget(fullText, attachment, target);
@@ -2141,8 +2149,8 @@ async function sendNoticeWithAttachmentSupport(
       anyOk = true;
       lastDeliveryType = res.deliveryType;
       sentChatIds.push(target.chatId.replace(/^\./, ''));
-    } else {
-      lastError = res.error;
+    } else if (res.error) {
+      errors.push(`${target.chatId}${target.threadId ? `#${target.threadId}` : ''}: ${res.error}`);
     }
   }
 
@@ -2153,7 +2161,7 @@ async function sendNoticeWithAttachmentSupport(
     attachment,
     fullText,
     sentChatIds,
-    error: lastError,
+    error: errors.length > 0 ? errors.join(' | ') : undefined,
   };
 }
 
@@ -2232,20 +2240,50 @@ async function upsertNoticeRowsSafe(
       .upsert(payload, { onConflict: 'link', ignoreDuplicates })
       .select('id');
 
-  const firstAttempt = await tryUpsert(rows);
+  const isPublishedAtMissing = (msg: string) => msg.toLowerCase().includes('published_at');
+  const isUniqueHashConflict = (msg: string, code?: string) =>
+    code === '23505' ||
+    msg.toLowerCase().includes('content_hash') ||
+    msg.toLowerCase().includes('duplicate key');
+
+  const attemptSafe = async (payload: NoticeInsertRow[]) => {
+    const res = await tryUpsert(payload);
+    if (!res.error) return res;
+    if (isPublishedAtMissing(res.error.message)) {
+      console.warn('[DB] published_at column missing in schema; retrying without published_at.');
+      const stripped = payload.map(({ published_at: _omit, ...rest }) => rest);
+      return tryUpsert(stripped);
+    }
+    return res;
+  };
+
+  const firstAttempt = await attemptSafe(rows);
   if (!firstAttempt.error) {
     return { insertedIds: (firstAttempt.data || []).map((r) => String(r.id)) };
   }
 
-  // যদি notices টেবিলে এখনো published_at কলাম যোগ না হয়ে থাকে, তবে কলামটি বাদ দিয়ে রিট্রাই করা হবে
-  if (firstAttempt.error.message.toLowerCase().includes('published_at')) {
-    console.warn('[DB] published_at column missing in schema; retrying without published_at.');
-    const strippedRows = rows.map(({ published_at: _omit, ...rest }) => rest);
-    const retryAttempt = await tryUpsert(strippedRows);
-    if (!retryAttempt.error) {
-      return { insertedIds: (retryAttempt.data || []).map((r) => String(r.id)) };
+  // একই ব্যাচে কোনো একটি নোটিশ unique(college_id, content_hash)-এ আটকে গেলে
+  // পুরো ব্যাচ যেন ব্যর্থ না হয়, তাই এক-এক করে নিরাপদে ইনসার্ট করা হবে
+  if (isUniqueHashConflict(firstAttempt.error.message, firstAttempt.error.code)) {
+    console.warn(
+      `[DB] Batch upsert hit unique conflict (${firstAttempt.error.message}); retrying row-by-row...`
+    );
+    const insertedIds: string[] = [];
+    for (const row of rows) {
+      const singleRes = await attemptSafe([row]);
+      if (!singleRes.error && singleRes.data) {
+        for (const r of singleRes.data) {
+          insertedIds.push(String(r.id));
+        }
+      } else if (singleRes.error) {
+        if (isUniqueHashConflict(singleRes.error.message, singleRes.error.code)) {
+          console.log(`[DB] Skipping duplicate content_hash notice: ${row.title}`);
+          continue;
+        }
+        return { insertedIds, errorMessage: singleRes.error.message };
+      }
     }
-    return { insertedIds: [], errorMessage: retryAttempt.error.message };
+    return { insertedIds };
   }
 
   return { insertedIds: [], errorMessage: firstAttempt.error.message };
@@ -2254,7 +2292,13 @@ async function upsertNoticeRowsSafe(
 async function processCollege(
   college: CollegeRow,
   globalConfig: TelegramRuntimeConfig
-): Promise<{ newCount: number; sentCount: number; warningError?: string }> {
+): Promise<{
+  newCount: number;
+  sentCount: number;
+  pendingCount?: number;
+  warningError?: string;
+  telegramError?: string;
+}> {
   console.log(`\n[College] Scraping ${college.name} (${college.notice_url})...`);
 
   const { notices: scrapedNotices } = await scrapeCollegeNotices(
@@ -2365,13 +2409,27 @@ async function processCollege(
 
   const dispatchQueue = pendingNotices || [];
   if (dispatchQueue.length === 0) {
-    return { newCount: genuinelyNewCount, sentCount: 0 };
+    return { newCount: genuinelyNewCount, sentCount: 0, pendingCount: 0 };
   }
 
   console.log(`[Dispatch] ${dispatchQueue.length} pending notices in Telegram queue for ${college.name}`);
   const targets = resolveCollegeTelegramTargets(college, globalConfig);
 
+  if (!globalConfig.botToken || targets.length === 0) {
+    const missingCfgErr = !globalConfig.botToken
+      ? 'Telegram Bot Token কনফিগার করা নেই (settings টেবিল বা GitHub Secret যাচাই করুন)'
+      : 'Telegram Chat ID কনফিগার করা নেই (কলেজ বা ডিফল্ট সেটিংস যাচাই করুন)';
+    console.error(`[Telegram] Skipping ${dispatchQueue.length} notice(s) for ${college.name}: ${missingCfgErr}`);
+    return {
+      newCount: genuinelyNewCount,
+      sentCount: 0,
+      pendingCount: dispatchQueue.length,
+      telegramError: missingCfgErr,
+    };
+  }
+
   let sentCount = 0;
+  let lastTelegramError: string | undefined;
   let deadlinesChanged = false;
   for (const row of dispatchQueue) {
     const sendRes = await sendNoticeWithAttachmentSupport(
@@ -2441,8 +2499,13 @@ async function processCollege(
           }
         }
       }
+      if (sendRes.error) {
+        lastTelegramError = sendRes.error;
+        console.warn(`[Telegram] Partial target failure for "${row.title}": ${sendRes.error}`);
+      }
     } else {
-      console.error(`[Telegram] Failed to send "${row.title}" (will retry next run): ${sendRes.error}`);
+      lastTelegramError = sendRes.error || 'অজানা টেলিগ্রাম ত্রুটি';
+      console.error(`[Telegram] Failed to send "${row.title}" (will retry next run): ${lastTelegramError}`);
     }
   }
 
@@ -2457,8 +2520,14 @@ async function processCollege(
     );
   }
 
-  console.log(`[Telegram] Sent ${sentCount} telegram messages for ${college.name}`);
-  return { newCount: genuinelyNewCount, sentCount };
+  const remainingPending = Math.max(0, dispatchQueue.length - sentCount);
+  console.log(`[Telegram] Sent ${sentCount}/${dispatchQueue.length} telegram messages for ${college.name}`);
+  return {
+    newCount: genuinelyNewCount,
+    sentCount,
+    pendingCount: remainingPending,
+    ...(lastTelegramError ? { telegramError: lastTelegramError } : {}),
+  };
 }
 
 function getDhakaDateAndHour(date = new Date()): { dhakaDate: string; dhakaHour: number } {
@@ -2466,20 +2535,76 @@ function getDhakaDateAndHour(date = new Date()): { dhakaDate: string; dhakaHour:
   const hourStr = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Dhaka',
     hour: '2-digit',
-    hour12: false,
+    hourCycle: 'h23',
   }).format(date);
-  return { dhakaDate, dhakaHour: Number(hourStr) || 0 };
+  const parsed = Number(hourStr);
+  return { dhakaDate, dhakaHour: Number.isFinite(parsed) ? parsed % 24 : 0 };
+}
+
+async function saveDigestDiagnostics(
+  status: 'sent' | 'error' | 'skipped',
+  detail: string,
+  sentDate?: string
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const rows = [
+    { key: 'last_daily_digest_at', value: nowIso, updated_at: nowIso },
+    { key: 'last_daily_digest_status', value: status, updated_at: nowIso },
+    { key: 'last_daily_digest_error', value: status === 'error' ? detail.slice(0, 500) : '', updated_at: nowIso },
+  ];
+  if (sentDate) {
+    rows.push({ key: 'last_daily_digest_date', value: sentDate, updated_at: nowIso });
+  }
+  await supabase.from('settings').upsert(rows, { onConflict: 'key' });
 }
 
 async function maybeSendDailyDigest(globalConfig: TelegramRuntimeConfig): Promise<void> {
   const { dhakaDate, dhakaHour } = getDhakaDateAndHour();
 
-  // রাত ৯টা (21:00 BST) বা তার পরে দিনে একবারই ডাইজেস্ট পাঠানো হবে
-  if (dhakaHour < 21 || globalConfig.lastDailyDigestDate === dhakaDate) {
+  // রাত ৯টা থেকে ১১:৫৯ (21:00–23:59 BST)-এর মধ্যে দিনে একবারই ডাইজেস্ট পাঠানো হবে
+  if (dhakaHour < 21 || dhakaHour > 23 || globalConfig.lastDailyDigestDate === dhakaDate) {
     return;
   }
 
+  // Cloudflare Worker cron-এর সাথে ডুপ্লিকেট পাঠানো এড়াতে সর্বশেষ ডাইজেস্ট তারিখ ও সময় পুনরায় যাচাই
+  try {
+    const { data: freshRows } = await supabase
+      .from('settings')
+      .select('key, value')
+      .in('key', ['last_daily_digest_date', 'last_daily_digest_attempt_at']);
+
+    let freshDate = '';
+    let freshAttemptAt = '';
+    for (const r of freshRows || []) {
+      if (r.key === 'last_daily_digest_date' && typeof r.value === 'string') {
+        freshDate = r.value.trim();
+      }
+      if (r.key === 'last_daily_digest_attempt_at' && typeof r.value === 'string') {
+        freshAttemptAt = r.value.trim();
+      }
+    }
+    if (freshDate === dhakaDate) {
+      return;
+    }
+    if (freshAttemptAt) {
+      const attemptMs = Date.parse(freshAttemptAt);
+      if (!Number.isNaN(attemptMs) && Date.now() - attemptMs < 5 * 60 * 1000) {
+        console.log('[Daily Digest] Another runner is already sending today digest. Skipping.');
+        return;
+      }
+    }
+    await supabase.from('settings').upsert(
+      { key: 'last_daily_digest_attempt_at', value: new Date().toISOString(), updated_at: new Date().toISOString() },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // ignore lock read error and proceed safely
+  }
+
   if (!globalConfig.botToken || !globalConfig.chatId) {
+    const msg = 'Telegram Bot Token বা Chat ID কনফিগার না থাকায় ডেইলি ডাইজেস্ট পাঠানো যায়নি।';
+    console.warn(`[Daily Digest] Skipped: ${msg}`);
+    await saveDigestDiagnostics('error', msg);
     return;
   }
 
@@ -2557,17 +2682,12 @@ async function maybeSendDailyDigest(globalConfig: TelegramRuntimeConfig): Promis
   }
 
   if (digestSentAny) {
-    await supabase.from('settings').upsert(
-      {
-        key: 'last_daily_digest_date',
-        value: dhakaDate,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'key' }
-    );
+    await saveDigestDiagnostics('sent', `Sent to ${digestTargets.length} target(s)`, dhakaDate);
     console.log(`[Daily Digest] Sent successfully for ${dhakaDate} (${digestTargets.length} chat(s))`);
   } else {
-    console.error(`[Daily Digest] Failed to send: ${lastDigestErr || 'No valid Chat ID'}`);
+    const errText = lastDigestErr || 'No valid Chat ID';
+    await saveDigestDiagnostics('error', errText);
+    console.error(`[Daily Digest] Failed to send: ${errText}`);
   }
 }
 
@@ -2613,12 +2733,16 @@ async function maybeSendDeadlineReminders(globalConfig: TelegramRuntimeConfig): 
         `📌 ${entry.title}\n` +
         `🔗 ${entry.link}`;
 
-      const entryThreadFallback = entry.thread_id ?? globalConfig.telegramThreadId ?? undefined;
-      const customTargets = parseTelegramTargets(entry.chat_id, entryThreadFallback);
+      const entryThreadId =
+        typeof entry.thread_id === 'number' && entry.thread_id > 0 ? entry.thread_id : undefined;
+      const customTargets = parseTelegramTargets(entry.chat_id, entryThreadId);
       const targets =
         customTargets.length > 0
           ? customTargets
-          : parseTelegramTargets(globalConfig.chatId, entryThreadFallback);
+          : parseTelegramTargets(
+              globalConfig.chatId,
+              entryThreadId ?? globalConfig.telegramThreadId ?? undefined
+            );
       const sentSet = new Set<string>();
       let sentOk = false;
 
@@ -2960,7 +3084,9 @@ interface CollegeScanLogEntry {
   status: 'ok' | 'error';
   new_notices: number;
   sent_count: number;
+  pending_notices?: number;
   error_message?: string | null;
+  telegram_error?: string | null;
 }
 
 let activeNormalRunId = TEST_RUN_ID;
@@ -3058,14 +3184,23 @@ async function main() {
 
   let totalNew = 0;
   let totalSent = 0;
+  let totalPending = 0;
   let failedColleges = 0;
+  let telegramFailedColleges = 0;
   const collegeResults: CollegeScanLogEntry[] = [];
 
   for (const college of activeColleges) {
     try {
-      const { newCount, sentCount, warningError } = await processCollege(college, globalConfig);
+      const { newCount, sentCount, pendingCount = 0, warningError, telegramError } = await processCollege(
+        college,
+        globalConfig
+      );
       totalNew += newCount;
       totalSent += sentCount;
+      totalPending += pendingCount;
+      if (telegramError) {
+        telegramFailedColleges += 1;
+      }
       if (warningError) {
         failedColleges += 1;
         collegeResults.push({
@@ -3075,16 +3210,21 @@ async function main() {
           status: 'error',
           new_notices: newCount,
           sent_count: sentCount,
+          pending_notices: pendingCount,
           error_message: warningError,
+          telegram_error: telegramError || null,
         });
       } else {
         collegeResults.push({
           college_id: college.id,
           college_name: college.name,
           notice_url: college.notice_url,
-          status: 'ok',
+          status: telegramError ? 'error' : 'ok',
           new_notices: newCount,
           sent_count: sentCount,
+          pending_notices: pendingCount,
+          ...(telegramError ? { error_message: `টেলিগ্রাম ত্রুটি: ${telegramError}` } : {}),
+          telegram_error: telegramError || null,
         });
       }
     } catch (err: unknown) {
@@ -3108,8 +3248,17 @@ async function main() {
   await maybeSendDeadlineReminders(globalConfig);
   await maybeCleanupOldScanLogs(globalConfig);
 
-  const summaryMsg = `${activeColleges.length} টি কলেজ চেক হয়েছে · নতুন নোটিশ ${totalNew} টি · টেলিগ্রাম প্রেরিত ${totalSent} টি`;
-  await saveAutoScanSettingsStatus(failedColleges > 0 ? 'partial_error' : 'success', summaryMsg);
+  const summaryParts = [
+    `${activeColleges.length} টি কলেজ চেক হয়েছে`,
+    `নতুন নোটিশ ${totalNew} টি`,
+    `টেলিগ্রাম প্রেরিত ${totalSent} টি`,
+  ];
+  if (totalPending > 0) {
+    summaryParts.push(`অপেক্ষমাণ/ব্যর্থ ${totalPending} টি`);
+  }
+  const hasAnyFailure = failedColleges > 0 || telegramFailedColleges > 0;
+  const summaryMsg = summaryParts.join(' · ');
+  await saveAutoScanSettingsStatus(hasAnyFailure ? 'partial_error' : 'success', summaryMsg);
 
   if (activeNormalRunId) {
     await supabase
@@ -3124,7 +3273,9 @@ async function main() {
           total_colleges: activeColleges.length,
           new_notices: totalNew,
           sent_count: totalSent,
+          pending_notices: totalPending,
           failed_colleges: failedColleges,
+          telegram_failed_colleges: telegramFailedColleges,
           college_results: collegeResults,
         },
       })
@@ -3132,7 +3283,7 @@ async function main() {
   }
 
   console.log(
-    `\n[Scraper] Finished. New notices: ${totalNew}, Telegram sent: ${totalSent}, Failed colleges: ${failedColleges}`
+    `\n[Scraper] Finished. New notices: ${totalNew}, Telegram sent: ${totalSent}, Pending: ${totalPending}, Failed colleges: ${failedColleges}, Telegram errors: ${telegramFailedColleges}`
   );
 }
 

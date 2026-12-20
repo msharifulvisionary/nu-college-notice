@@ -25,6 +25,7 @@ import {
   AdminBroadcastPayload,
   AdminBroadcastResponse,
   TelegramBotVerifyResponse,
+  TelegramDiagnostics,
   TelegramSettingsResponse,
   TelegramWebhookStatus,
 } from '../types';
@@ -142,6 +143,7 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
   const [testThreadIdOverride, setTestThreadIdOverride] = useState('');
 
   const [isLoadingSettings, setIsLoadingSettings] = useState(true);
+  const [diagnostics, setDiagnostics] = useState<TelegramDiagnostics | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isVerifyingBot, setIsVerifyingBot] = useState(false);
   const [botCheckResult, setBotCheckResult] = useState<TelegramBotVerifyResponse | null>(null);
@@ -183,6 +185,9 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
             ? String(data.telegram_thread_id)
             : ''
         );
+        if (data.diagnostics) {
+          setDiagnostics(data.diagnostics);
+        }
         if (hookData) {
           setWebhookStatus(hookData);
         }
@@ -446,6 +451,89 @@ export const TelegramTester: React.FC<TelegramTesterProps> = ({
           </div>
         ) : (
           <form onSubmit={handleSave} className="mt-5 space-y-4">
+            {/* লাইভ টেলিগ্রাম ও ডেইলি ডাইজেস্ট ডায়াগনস্টিক স্ট্যাটাস */}
+            {diagnostics && (
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold text-slate-500">অপেক্ষমাণ নোটিশ</div>
+                    <div
+                      className={`text-sm font-extrabold tabular-nums mt-0.5 ${
+                        diagnostics.pending_notices_count > 0 ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {diagnostics.pending_notices_count} টি
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold text-slate-500">অটো-স্ক্যান</div>
+                    <div
+                      className={`text-sm font-extrabold mt-0.5 ${
+                        diagnostics.auto_scan_enabled ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {diagnostics.auto_scan_enabled ? 'চালু' : 'বন্ধ'}
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold text-slate-500">GitHub অটো-ট্রিগার</div>
+                    <div
+                      className={`text-sm font-extrabold mt-0.5 ${
+                        diagnostics.has_github_secrets ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {diagnostics.has_github_secrets ? 'যুক্ত আছে' : 'কনফিগার নেই'}
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+                    <div className="text-[10px] font-semibold text-slate-500">সর্বশেষ ডেইলি ডাইজেস্ট</div>
+                    <div
+                      className={`text-xs font-extrabold mt-1 truncate ${
+                        diagnostics.last_daily_digest_status === 'error'
+                          ? 'text-rose-700'
+                          : diagnostics.last_daily_digest_date
+                            ? 'text-emerald-700'
+                            : 'text-slate-600'
+                      }`}
+                    >
+                      {diagnostics.last_daily_digest_status === 'error'
+                        ? 'পাঠাতে ব্যর্থ'
+                        : diagnostics.last_daily_digest_date || 'এখনো যায়নি'}
+                    </div>
+                  </div>
+                </div>
+
+                {(!hasSavedToken || !chatId.trim()) && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 font-medium">
+                    ডাটাবেজে এখনো Telegram Bot Token অথবা Chat ID সেভ করা নেই—নতুন নোটিশ ও ডেইলি ডাইজেস্ট পেতে সেভ করুন।
+                  </div>
+                )}
+
+                {!diagnostics.has_github_secrets && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 font-medium">
+                    Cloudflare Worker-এ <strong>GITHUB_TOKEN</strong> বা <strong>GITHUB_REPO</strong> সেট করা নেই, তাই অটো-স্ক্যান স্বয়ংক্রিয়ভাবে চলতে পারবে না।
+                  </div>
+                )}
+
+                {diagnostics.last_daily_digest_status === 'error' &&
+                  diagnostics.last_daily_digest_error && (
+                    <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 font-medium">
+                      সর্বশেষ ডেইলি ডাইজেস্ট ত্রুটি: {diagnostics.last_daily_digest_error}
+                    </div>
+                  )}
+
+                {diagnostics.last_auto_scan_message && (
+                  <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2">
+                    <span className="font-semibold text-slate-700">সর্বশেষ স্ক্যান:</span>
+                    <span>{diagnostics.last_auto_scan_message}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {/* Bot Token Input */}
               <div>

@@ -76,12 +76,13 @@ export const ScanLogsTab: React.FC<ScanLogsTabProps> = ({
     return logs.filter((log) => {
       const mode = log.result?.mode || 'normal';
       const failedCount = log.result?.failed_colleges ?? 0;
+      const tgFailedCount = log.result?.telegram_failed_colleges ?? 0;
 
       if (filterType === 'auto') {
         return mode === 'normal';
       }
       if (filterType === 'errors') {
-        return log.status === 'error' || failedCount > 0;
+        return log.status === 'error' || failedCount > 0 || tgFailedCount > 0;
       }
       if (filterType === 'manual_test') {
         return mode === 'test' || mode === 'baseline';
@@ -263,8 +264,11 @@ export const ScanLogsTab: React.FC<ScanLogsTabProps> = ({
                 (log.result?.sample && log.result.sample.length > 0);
               const isExpanded = expandedRunId === log.id;
               const failedCount = log.result?.failed_colleges ?? 0;
+              const tgFailedCount = log.result?.telegram_failed_colleges ?? 0;
+              const pendingCount = log.result?.pending_notices ?? 0;
               const durationText = formatDurationSeconds(log.result?.duration_ms);
-              const hasPartialError = log.status === 'success' && failedCount > 0;
+              const hasPartialError =
+                log.status === 'success' && (failedCount > 0 || tgFailedCount > 0);
 
               return (
                 <div key={log.id} className="bg-white">
@@ -334,6 +338,22 @@ export const ScanLogsTab: React.FC<ScanLogsTabProps> = ({
                             </span>
                             <span aria-hidden="true">·</span>
                             <span>টেলিগ্রাম প্রেরিত: {log.result?.sent_count ?? 0}টি</span>
+                            {pendingCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-semibold text-amber-700">
+                                  অপেক্ষমাণ: {pendingCount}টি
+                                </span>
+                              </>
+                            )}
+                            {tgFailedCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-semibold text-rose-700">
+                                  টেলিগ্রাম ত্রুটি: {tgFailedCount}টি
+                                </span>
+                              </>
+                            )}
                             {failedCount > 0 && (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -422,7 +442,9 @@ export const ScanLogsTab: React.FC<ScanLogsTabProps> = ({
                                     {entry.sent_count}
                                   </td>
                                   <td className="py-2 pl-3 text-rose-700 break-words">
-                                    {entry.error_message || '—'}
+                                    {entry.telegram_error
+                                      ? `টেলিগ্রাম: ${entry.telegram_error}`
+                                      : entry.error_message || '—'}
                                   </td>
                                 </tr>
                               ))}
